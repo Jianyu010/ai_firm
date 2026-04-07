@@ -53,7 +53,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["rich"],   # terminal display no longer used at runtime
+    excludes=["rich", "PyQt5", "PyQt6"],   # exclude competing Qt bindings
     cipher=block_cipher,
     noarchive=False,
 )
