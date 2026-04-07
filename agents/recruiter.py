@@ -47,6 +47,44 @@ def _parse_roles(raw: str) -> list[dict]:
     ]
 
 
+async def _consolidate(roles: list[dict], allowed_models: list[dict] | None = None) -> list[dict]:
+    """
+    Second-pass: merge redundant or overlapping roles from the initial draft.
+    Only fires when the initial draft has more than 3 roles.
+    Returns the original list unchanged if the LLM produces an equal or larger set.
+    """
+    if len(roles) <= 3:
+        return roles
+
+    model_section = (
+        f"\n\n{format_for_recruiter(allowed_models)}"
+        if allowed_models
+        else ""
+    )
+    raw_roles = json.dumps(roles, indent=2)
+    messages = [
+        {
+            "role": "user",
+            "content": (
+                f"Here is a draft team of {len(roles)} roles:\n\n{raw_roles}\n\n"
+                "Merge any roles that are redundant, overlapping, or could be done "
+                "sequentially by one worker. Do NOT merge roles that genuinely require "
+                "different models or truly parallel execution.\n"
+                "When merging, combine the tasks and output_format descriptions into "
+                "the surviving role. Update receives_from to reflect any merges.\n"
+                f"{model_section}\n\n"
+                "Output only the consolidated JSON array."
+            ),
+        }
+    ]
+    raw = await chat(MODEL, _SYSTEM, messages)
+    consolidated = _parse_roles(raw)
+    # Safety: if LLM hallucinated extras or returned nothing useful, keep original
+    if not consolidated or len(consolidated) >= len(roles):
+        return roles
+    return consolidated
+
+
 async def spawn(plan: str, phase: int = 1, allowed_models: list[dict] | None = None) -> list[dict]:
     """Read the plan and return role specs for the given phase."""
     model_section = (
@@ -69,4 +107,5 @@ async def spawn(plan: str, phase: int = 1, allowed_models: list[dict] | None = N
     ]
     raw = await chat(MODEL, _SYSTEM, messages)
     roles = _parse_roles(raw)
+    roles = await _consolidate(roles, allowed_models)
     return roles

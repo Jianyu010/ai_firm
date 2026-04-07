@@ -14,7 +14,7 @@ _client = ollama.AsyncClient(host="http://127.0.0.1:11434")
 async def chat(model: str, system: str, messages: list[dict]) -> str:
     """Single async call to Ollama. Returns the response text."""
     full_messages = [{"role": "system", "content": system}] + messages
-    response = await _client.chat(model=model, messages=full_messages)
+    response = await _client.chat(model=model, messages=full_messages, keep_alive=-1)
     return response.message.content
 
 
@@ -71,7 +71,7 @@ async def chat_with_tools(
     full_messages = [{"role": "system", "content": system}] + history
 
     for _ in range(max_iterations):
-        response = await _client.chat(model=model, messages=full_messages, tools=tools)
+        response = await _client.chat(model=model, messages=full_messages, tools=tools, keep_alive=-1)
         msg = response.message
         content = msg.content or ""
 
@@ -110,6 +110,11 @@ async def chat_with_tools(
     # Hit iteration cap
     last = next((m for m in reversed(full_messages) if m["role"] == "assistant"), None)
     return (last["content"] if last else ""), history
+
+
+async def close() -> None:
+    """Close the shared Ollama HTTP client to allow clean event-loop shutdown."""
+    await _client._client.aclose()
 
 
 def load_prompt(name: str) -> str:

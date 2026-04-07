@@ -1,109 +1,132 @@
+"""
+main.py — AI Firm GUI entry point.
+
+Launches a Qt window (via PySide6 + qasync) so the firm runs as a standalone
+desktop application instead of inside a terminal.
+
+Install deps:  pip install PySide6 qasync
+Bundle as app: pyinstaller aifirm.spec
+"""
+
 import asyncio
+import os
 import sys
 from pathlib import Path
 
-# Make imports work regardless of invocation directory
+# Make project-root imports work regardless of invocation directory
 sys.path.insert(0, str(Path(__file__).parent))
 
+import qasync
+from PySide6.QtWidgets import QApplication, QMessageBox
+
 from core import blackboard, logger as disk_log, sandbox
-from core.workspace import check_safety, scan as scan_workspace
+from core.workspace import scan as scan_workspace
 from core.graph import GRAPH
-from core.display import ui
+from core.gui import ui, FirmWindow, StartupDialog, APP_STYLE
+from core.ollama_client import close as close_ollama
 
 
-async def run(task: str, cwd: Path) -> None:
-    # --- Init all path-dependent modules with CWD ---
+# ── Async firm runner ─────────────────────────────────────────────────────────
+
+async def run_firm(task: str, cwd: Path) -> None:
+    """Run the full AI Firm graph inside the qasync event loop."""
     blackboard.init(cwd)
     blackboard.reset()
     disk_log.init(cwd)
     sandbox.init(cwd)
 
-    # --- Scan existing files so Manager can assess scratch vs incremental ---
     ws_scan = scan_workspace(cwd)
-
     ui.start(task)
-    final_state = None
 
+    final_state = None
     try:
         initial_state = {
-            "task": task,
-            "workspace": str(cwd),
-            "workspace_scan": ws_scan,
-            "plan": "",
-            "roles": [],
-            "worker_results": [],
+            "task":                task,
+            "workspace":           str(cwd),
+            "workspace_scan":      ws_scan,
+            "plan":                "",
+            "roles":               [],
+            "worker_results":      [],
             "verification_report": [],
-            "deliberation": "",
-            "exploration_report": "",
-            "research_report": "",
-            "allowed_models": [],
-            "current_phase": 1,
+            "deliberation":        "",
+            "exploration_report":  "",
+            "research_report":     "",
+            "allowed_models":      [],
+            "current_phase":       1,
             "phase_worker_results": [],
-            "gate_raw": "",
-            "gate_decision": "",
-            "gate_feedback": "",
-            "revision_count": 0,
+            "gate_raw":            "",
+            "gate_decision":       "",
+            "gate_feedback":       "",
+            "revision_count":      0,
             "rejector_plan_count": 0,
-            "events": [f"Task received: {task}"],
+            "events":              [f"Task received: {task}"],
         }
 
         final_state = await GRAPH.ainvoke(initial_state)
 
         decision = final_state.get("gate_decision", "N/A")
-        ui.log_event(f"[bold green]COMPLETE[/bold green] — Gate: {decision}  ·  logs → .aifirm/logs")
+        ui.log_event(
+            f"[bold green]COMPLETE[/bold green] — Gate: {decision}"
+            f"  ·  logs → .aifirm/logs"
+        )
         await asyncio.sleep(1)
 
+    except Exception as exc:
+        ui.log_event(f"[bold red]ERROR[/bold red] {exc}")
+        raise
+
     finally:
+        await close_ollama()
         ui.stop()
 
-    if not final_state:
-        return
+    if final_state:
+        _append_results(final_state, cwd)
 
-    # --- Print final results ---
-    print("\n" + "=" * 60)
-    print("  FINAL RESULTS")
-    print("=" * 60)
 
-    results = final_state.get("worker_results", [])
+def _append_results(state: dict, cwd: Path) -> None:
+    """Summarise finished worker outputs into the event log."""
+    results = state.get("worker_results", [])
+    ui.log_event(f"─── FINAL RESULTS  ({len(results)} workers) ───")
     for r in results:
-        print(f"\n{'─' * 60}")
-        print(f"  {r['title']}  ({r['role_id']})")
-        print(f"{'─' * 60}")
-        print(r["output"])
-        if "sandbox" in r:
-            s = r["sandbox"]
-            print(f"\n[Sandbox exit: {s['exit_code']}]")
-            if s["stdout"]:
-                print(f"stdout:\n{s['stdout']}")
-            if s["stderr"]:
-                print(f"stderr:\n{s['stderr']}")
-            if s.get("files_created"):
-                print(f"files written: {', '.join(s['files_created'])}")
+        ui.log_event(f"[bold]{r['title']}[/bold]  ({r['role_id']})")
+        sb = r.get("sandbox", {})
+        if sb.get("files_created"):
+            ui.log_event(f"  files: {', '.join(sb['files_created'])}")
+    ui.log_event(f"Workspace → {cwd}")
+    ui.log_event(f"Logs      → {cwd / '.aifirm' / 'logs'}")
 
-    print("\n" + "=" * 60)
-    print("  BLACKBOARD")
-    print("=" * 60)
-    print(blackboard.read())
-    print(f"\nWorkspace  → {cwd}")
-    print(f"Logs       → {cwd / '.aifirm' / 'logs'}")
 
+# ── Qt application entry point ────────────────────────────────────────────────
 
 def main() -> None:
-    if len(sys.argv) < 2:
-        print("Usage: aifirm \"<task description>\"")
-        sys.exit(1)
+    app = QApplication(sys.argv)
+    app.setApplicationName("AI Firm")
+    app.setStyleSheet(APP_STYLE)
 
-    task = " ".join(sys.argv[1:])
-    cwd = Path.cwd().resolve()
+    # qasync makes the Qt event loop also drive asyncio coroutines
+    loop = qasync.QEventLoop(app)
+    asyncio.set_event_loop(loop)
 
-    # --- Safety check ---
-    safe, reason = check_safety(cwd)
-    if not safe:
-        print(f"\n[aifirm] Unsafe workspace: {reason}")
-        print("Change to a project directory and try again.\n")
-        sys.exit(1)
+    # Collect task + workspace before opening the main window
+    dialog = StartupDialog()
+    if dialog.exec() != StartupDialog.DialogCode.Accepted:
+        sys.exit(0)
 
-    asyncio.run(run(task, cwd))
+    task = dialog.task
+    cwd  = dialog.workspace
+
+    # Create the main window and inject it into the display singleton
+    window = FirmWindow()
+    ui._window = window
+
+    # Schedule the firm coroutine; it will start as soon as run_forever() begins
+    loop.create_task(run_firm(task, cwd))
+
+    # Run Qt + asyncio together; exits when the user closes the last window
+    with loop:
+        loop.run_forever()
+
+    os._exit(0)   # safety net: ensure clean exit even if connections linger
 
 
 if __name__ == "__main__":

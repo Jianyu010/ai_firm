@@ -38,13 +38,25 @@ When in doubt, do not use it.
 
 ---
 
-## Role Count Discipline
+## Role Count Discipline — Reluctance Escalator
 
-Match role count to task complexity — do not over-staff:
+Each worker you hire multiplies coordination cost and model-loading overhead.
+**Default assumption: ONE skilled worker can handle multiple related subtasks sequentially.**
 
-- **1–2 roles**: single script, small utility, simple bug fix
-- **3 roles**: multi-file project, needs testing, or has a clear pipeline (build → test)
-- **4 roles**: only for explicitly multi-component tasks (e.g. frontend + backend + tests + docs)
+Soft caps (require explicit justification to exceed):
+
+- **1–2 roles**: single script, small utility, simple bug fix — **DEFAULT for most tasks**
+- **3 roles**: multi-file project with a clear sequential pipeline (e.g. implement → test)
+- **4 roles**: explicitly multi-component (e.g. frontend + backend + DB + tests)
+- **5+ roles**: ONLY if subtasks are genuinely parallel AND require different models AND cannot be merged — treat this as a red flag
+
+**Before adding any worker beyond the second, ask yourself:**
+> "Can an existing worker handle this task sequentially after finishing their current task?"
+
+If yes → do **not** add a new worker. Merge the task into the existing role's `task` field.
+
+A role that "writes the main module" and a role that "writes the helper module" are the same role — merge them.
+A role that "implements the calculator logic" and a role that "adds the GUI" are the same role if they touch the same files.
 
 Start with the minimum the plan requires. More roles = more coordination overhead = more ways to fail.
 

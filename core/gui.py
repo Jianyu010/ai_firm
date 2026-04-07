@@ -1,0 +1,800 @@
+"""
+core/gui.py — Qt6-based live display for AI Firm.
+
+Drop-in replacement for core/display.py — identical public API on FirmDisplay.
+
+Layout fix vs terminal version
+───────────────────────────────
+The terminal display used Rich Columns([recruiter, *workers]) which sometimes
+stacked panels vertically when total width exceeded the terminal width, pushing
+Gate and Summarizer off screen.  Here a QSplitter(Vertical) gives the middle
+row a guaranteed pixel allocation, and a QHBoxLayout keeps recruiter and the
+workers QScrollArea always side-by-side regardless of worker count.  Workers
+overflow horizontally (scrollbar) — never vertically.
+
+Requires:  pip install PySide6 qasync
+"""
+
+from __future__ import annotations
+
+import html as _html
+import re
+from datetime import datetime
+from pathlib import Path
+from typing import Literal
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QTextCursor
+from PySide6.QtWidgets import (
+    QApplication, QDialog, QFileDialog, QFrame,
+    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
+    QPushButton, QPlainTextEdit, QScrollArea, QSizePolicy,
+    QSplitter, QTextEdit, QVBoxLayout, QWidget,
+)
+
+from core import logger as disk_log
+
+
+# ── Dracula-inspired dark palette ─────────────────────────────────────────────
+_BG      = "#282a36"
+_SURFACE = "#383a4a"
+_COMMENT = "#6272a4"
+_FG      = "#f8f8f2"
+_CYAN    = "#8be9fd"
+_GREEN   = "#50fa7b"
+_YELLOW  = "#f1fa8c"
+_RED     = "#ff5555"
+_MAGENTA = "#ff79c6"
+_BLUE    = "#bd93f9"
+_ORANGE  = "#ffb86c"
+
+_STATUS_COLORS = {
+    "RUNNING":  _YELLOW,
+    "DONE":     _GREEN,
+    "FAILED":   _RED,
+    "REVISION": _CYAN,
+}
+
+_DECISION_COLORS = {
+    "APPROVED":       _GREEN,
+    "NEEDS_REVISION": _CYAN,
+    "PHASE_COMPLETE": _BLUE,
+    "FAILED":         _RED,
+}
+
+_MODE_COLORS = {
+    "PLANNING":     _CYAN,
+    "DELIBERATING": _BLUE,
+    "REVIEWING":    _MAGENTA,
+    "READY":        _GREEN,
+}
+
+
+# ── Rich → HTML ───────────────────────────────────────────────────────────────
+_RICH_PALETTE = {
+    "green": _GREEN, "red": _RED, "cyan": _CYAN,
+    "yellow": _YELLOW, "blue": _BLUE, "magenta": _MAGENTA,
+    "dim": _COMMENT, "white": _FG, "orange": _ORANGE,
+}
+_LEFTOVER_TAG = re.compile(r"\[[^\]]*\]")
+
+
+def _rich_to_html(text: str) -> str:
+    """Convert Rich markup tags to HTML spans for display in QTextEdit."""
+    s = _html.escape(text)
+    for name, hex_val in _RICH_PALETTE.items():
+        # [bold color]…[/bold color]
+        s = re.sub(
+            rf"\[bold {re.escape(name)}\](.*?)\[/bold {re.escape(name)}\]",
+            rf'<b><span style="color:{hex_val}">\1</span></b>',
+            s, flags=re.DOTALL,
+        )
+        # [color]…[/color]
+        s = re.sub(
+            rf"\[{re.escape(name)}\](.*?)\[/{re.escape(name)}\]",
+            rf'<span style="color:{hex_val}">\1</span>',
+            s, flags=re.DOTALL,
+        )
+    s = re.sub(r"\[bold\](.*?)\[/bold\]", r"<b>\1</b>", s, flags=re.DOTALL)
+    s = re.sub(
+        r"\[dim\](.*?)\[/dim\]",
+        rf'<span style="color:{_COMMENT}">\1</span>',
+        s, flags=re.DOTALL,
+    )
+    return _LEFTOVER_TAG.sub("", s)
+
+
+def _now() -> str:
+    return datetime.now().strftime("%H:%M:%S")
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+def _group_style(border: str, title: str) -> str:
+    """Return a stylesheet string for a QGroupBox with a coloured border."""
+    return (
+        f"QGroupBox {{"
+        f"  border: 2px solid {border};"
+        f"  border-radius: 6px;"
+        f"  margin-top: 22px;"
+        f"  padding: 4px;"
+        f"  background-color: {_SURFACE};"
+        f"}}"
+        f"QGroupBox::title {{"
+        f"  subcontrol-origin: margin;"
+        f"  left: 12px;"
+        f"  padding: 2px 6px;"
+        f"  color: {title};"
+        f"  font-weight: bold;"
+        f"  font-size: 13px;"
+        f"}}"
+    )
+
+
+def _append_html(edit: QTextEdit, html_line: str) -> None:
+    """Append one HTML line to a QTextEdit and auto-scroll to bottom."""
+    cursor = edit.textCursor()
+    cursor.movePosition(QTextCursor.MoveOperation.End)
+    edit.setTextCursor(cursor)
+    edit.insertHtml(html_line + "<br>")
+    sb = edit.verticalScrollBar()
+    sb.setValue(sb.maximum())
+
+
+# ── Global application stylesheet ─────────────────────────────────────────────
+APP_STYLE = f"""
+QWidget {{
+    background-color: {_BG};
+    color: {_FG};
+    font-family: "Menlo", "SF Mono", "Consolas", "Courier New", monospace;
+    font-size: 12px;
+}}
+QMainWindow, QDialog {{
+    background-color: {_BG};
+}}
+QTextEdit, QPlainTextEdit {{
+    background-color: {_BG};
+    border: none;
+    color: {_FG};
+    selection-background-color: {_COMMENT};
+}}
+QLineEdit {{
+    background-color: {_SURFACE};
+    border: 1px solid {_COMMENT};
+    border-radius: 4px;
+    padding: 5px 8px;
+    color: {_FG};
+}}
+QScrollArea {{
+    border: none;
+    background-color: {_BG};
+}}
+QScrollBar:vertical {{
+    background: {_BG};
+    width: 7px;
+    margin: 0;
+}}
+QScrollBar::handle:vertical {{
+    background: {_COMMENT};
+    border-radius: 3px;
+    min-height: 20px;
+}}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+QScrollBar:horizontal {{
+    background: {_BG};
+    height: 7px;
+    margin: 0;
+}}
+QScrollBar::handle:horizontal {{
+    background: {_COMMENT};
+    border-radius: 3px;
+    min-width: 20px;
+}}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; }}
+QSplitter::handle:vertical   {{ background: {_COMMENT}; height: 2px; }}
+QSplitter::handle:horizontal {{ background: {_COMMENT}; width:  2px; }}
+QPushButton {{
+    background-color: {_SURFACE};
+    border: 1px solid {_COMMENT};
+    border-radius: 4px;
+    padding: 6px 16px;
+    color: {_FG};
+}}
+QPushButton:hover   {{ background-color: {_COMMENT}; }}
+QPushButton:pressed {{ background-color: {_BLUE}; color: {_BG}; }}
+QLabel {{ background: transparent; }}
+"""
+
+
+# ── WorkerCard ────────────────────────────────────────────────────────────────
+
+class WorkerCard(QFrame):
+    """
+    A self-contained panel for one hired agent.
+
+    Width: minimum 290 px, grows to fill available horizontal space.
+    Height: always matches the middle splitter band — set by the parent layout.
+    Cards overflow horizontally into a QScrollArea, never vertically.
+    """
+
+    MIN_W = 290
+
+    def __init__(self, role: dict, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.role_id = role["role_id"]
+
+        self.setMinimumWidth(self.MIN_W)
+        # Expand both directions: width fills available space; height fills the
+        # middle splitter band so Gate/Summarizer are never pushed off screen.
+        self.setSizePolicy(
+            QSizePolicy.Policy.Preferred,
+            QSizePolicy.Policy.Expanding,
+        )
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(3)
+
+        # Title row: role name + status badge (always on the same line)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(6)
+
+        self._title_lbl = QLabel(_html.escape(role["title"]))
+        self._title_lbl.setStyleSheet(
+            f"color: {_FG}; font-weight: bold; font-size: 13px;")
+        self._title_lbl.setWordWrap(True)
+
+        self._badge = QLabel("RUNNING")
+        self._badge.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._badge.setMinimumWidth(66)
+        self._badge.setStyleSheet(
+            f"color: {_YELLOW}; font-weight: bold; font-size: 11px;")
+
+        title_row.addWidget(self._title_lbl, 1)
+        title_row.addWidget(self._badge)
+        layout.addLayout(title_row)
+
+        # Subtitle: model + upstream dependencies
+        deps = role.get("receives_from") or []
+        if isinstance(deps, str):
+            deps = [deps]
+        dep_str = f"  ← {', '.join(deps)}" if deps else ""
+        sub = QLabel(
+            f'<span style="color:{_COMMENT}">'
+            f'{_html.escape(role["model"])}{_html.escape(dep_str)}</span>'
+        )
+        sub.setTextFormat(Qt.TextFormat.RichText)
+        layout.addWidget(sub)
+
+        # Log area — takes all remaining vertical space inside the card
+        self._log = QTextEdit()
+        self._log.setReadOnly(True)
+        self._log.setPlaceholderText("waiting…")
+        layout.addWidget(self._log, 1)
+
+        self._set_border("RUNNING")
+
+    # ── Public ────────────────────────────────────────────────────────────────
+
+    def append_text(self, text: str) -> None:
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            _append_html(self._log, _rich_to_html(line))
+
+    def set_status(self, status: str) -> None:
+        color = _STATUS_COLORS.get(status, _FG)
+        self._badge.setText(status)
+        self._badge.setStyleSheet(
+            f"color: {color}; font-weight: bold; font-size: 11px;")
+        self._set_border(status)
+
+    # ── Internal ──────────────────────────────────────────────────────────────
+
+    def _set_border(self, status: str) -> None:
+        color = _STATUS_COLORS.get(status, _COMMENT)
+        self.setStyleSheet(
+            f"WorkerCard {{"
+            f"  border: 2px solid {color};"
+            f"  border-radius: 8px;"
+            f"  background-color: {_SURFACE};"
+            f"}}"
+        )
+
+
+# ── FirmWindow ────────────────────────────────────────────────────────────────
+
+class FirmWindow(QMainWindow):
+    """
+    Main monitoring window — the 'trading floor'.
+
+    Vertical layout (three splitter bands, all always visible):
+    ┌─ Header ──────────────────────────────────────────────────┐
+    ├─ TOP band ────────────────────────────────────────────────┤
+    │  Manager panel  (plain text, scrollable)                  │
+    │  Rejector panel (hidden until first entry)                │
+    ├─ MIDDLE band ─────────────────────────────────────────────┤
+    │  [Recruiter sidebar | Workers horizontal scroll area]     │
+    │   fixed 255 px       cards expand & scroll sideways       │
+    ├─ BOTTOM band ─────────────────────────────────────────────┤
+    │  Gate bar           (hidden until first decision)         │
+    │  Event / Summarizer log                                   │
+    └───────────────────────────────────────────────────────────┘
+
+    The splitter bands have setChildrenCollapsible(False) so every section
+    always occupies at least its minimum height — Gate and Summarizer can never
+    be pushed off screen regardless of how many worker cards are open.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("AI Firm")
+        self.resize(1440, 920)
+        self.setMinimumSize(960, 640)
+
+        self._cards: dict[str, WorkerCard] = {}
+        self._build_ui()
+
+    # ── Build ─────────────────────────────────────────────────────────────────
+
+    def _build_ui(self) -> None:
+        root = QWidget()
+        self.setCentralWidget(root)
+        root_layout = QVBoxLayout(root)
+        root_layout.setContentsMargins(8, 6, 8, 8)
+        root_layout.setSpacing(5)
+
+        # Header bar ──────────────────────────────────────────────────────────
+        self._header = QLabel("AI Firm")
+        self._header.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._header.setStyleSheet(
+            f"color: {_CYAN}; font-size: 15px; font-weight: bold;"
+            f" padding: 4px 0; border-bottom: 1px solid {_COMMENT};"
+        )
+        root_layout.addWidget(self._header)
+
+        # Vertical splitter — three fixed bands ───────────────────────────────
+        vsplit = QSplitter(Qt.Orientation.Vertical)
+        vsplit.setChildrenCollapsible(False)   # ← key: all bands always visible
+        root_layout.addWidget(vsplit, 1)
+
+        vsplit.addWidget(self._build_top_band())
+        vsplit.addWidget(self._build_middle_band())
+        vsplit.addWidget(self._build_bottom_band())
+
+        # Initial size ratios: top 28 %, middle 44 %, bottom 28 %
+        total = 920 - 30   # approx usable height
+        vsplit.setSizes([int(total * 0.28), int(total * 0.44), int(total * 0.28)])
+
+    # ── Band builders ─────────────────────────────────────────────────────────
+
+    def _build_top_band(self) -> QWidget:
+        w = QWidget()
+        w.setMinimumHeight(120)
+        layout = QVBoxLayout(w)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+
+        # Manager group (plain text — LLM plan has no Rich markup)
+        self._manager_box = QGroupBox("MANAGER — PLANNING")
+        self._manager_box.setStyleSheet(_group_style(_CYAN, _CYAN))
+        mgr_inner = QVBoxLayout(self._manager_box)
+        mgr_inner.setContentsMargins(4, 4, 4, 4)
+        self._manager_edit = QPlainTextEdit()
+        self._manager_edit.setReadOnly(True)
+        self._manager_edit.setPlaceholderText("Manager is thinking…")
+        mgr_inner.addWidget(self._manager_edit)
+        layout.addWidget(self._manager_box, 1)
+
+        # Rejector group (hidden until first entry, capped height)
+        self._rejector_box = QGroupBox("REJECTOR")
+        self._rejector_box.setStyleSheet(_group_style(_RED, _RED))
+        self._rejector_box.setMaximumHeight(145)
+        self._rejector_box.setMinimumHeight(80)
+        rej_inner = QVBoxLayout(self._rejector_box)
+        rej_inner.setContentsMargins(4, 4, 4, 4)
+        self._rejector_edit = QTextEdit()
+        self._rejector_edit.setReadOnly(True)
+        rej_inner.addWidget(self._rejector_edit)
+        self._rejector_box.setVisible(False)
+        layout.addWidget(self._rejector_box)
+
+        return w
+
+    def _build_middle_band(self) -> QWidget:
+        """
+        Horizontal band: recruiter sidebar (fixed width) + workers scroll area.
+
+        The workers area scrolls horizontally when cards overflow — they never
+        wrap vertically.  This prevents the layout collapse seen in the terminal
+        version where Rich Columns fell back to vertical stacking.
+        """
+        w = QWidget()
+        w.setMinimumHeight(160)
+        layout = QHBoxLayout(w)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(5)
+
+        # Recruiter sidebar — fixed 255 px, full height of this band
+        self._recruiter_box = QGroupBox("RECRUITER")
+        self._recruiter_box.setStyleSheet(_group_style(_YELLOW, _YELLOW))
+        self._recruiter_box.setFixedWidth(255)
+        rec_inner = QVBoxLayout(self._recruiter_box)
+        rec_inner.setContentsMargins(4, 4, 4, 4)
+        self._recruiter_edit = QTextEdit()
+        self._recruiter_edit.setReadOnly(True)
+        rec_inner.addWidget(self._recruiter_edit)
+        layout.addWidget(self._recruiter_box)
+
+        # Workers scroll area — takes all remaining horizontal space
+        # Horizontal overflow → scrollbar.  No vertical overflow possible.
+        self._workers_scroll = QScrollArea()
+        self._workers_scroll.setWidgetResizable(True)
+        self._workers_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._workers_scroll.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        self._workers_container = QWidget()
+        self._workers_container.setSizePolicy(
+            QSizePolicy.Policy.Preferred,    # never smaller than card min-widths
+            QSizePolicy.Policy.Expanding,    # always fill band height
+        )
+        self._workers_layout = QHBoxLayout(self._workers_container)
+        self._workers_layout.setContentsMargins(0, 0, 0, 0)
+        self._workers_layout.setSpacing(5)
+        self._workers_layout.addStretch()   # cards left-aligned; stretch fills gap
+
+        self._workers_scroll.setWidget(self._workers_container)
+        layout.addWidget(self._workers_scroll, 1)
+
+        return w
+
+    def _build_bottom_band(self) -> QWidget:
+        """Gate bar + event log — always visible at the bottom of the window."""
+        w = QWidget()
+        w.setMinimumHeight(100)
+        layout = QVBoxLayout(w)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+
+        # Gate bar — hidden until first gate decision
+        self._gate_label = QLabel()
+        self._gate_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._gate_label.setStyleSheet(
+            f"color: {_MAGENTA}; padding: 3px 10px;"
+            f" border: 1px solid {_MAGENTA}; border-radius: 4px;"
+        )
+        self._gate_label.setMaximumHeight(32)
+        self._gate_label.setVisible(False)
+        layout.addWidget(self._gate_label)
+
+        # Summarizer / event log
+        self._event_box = QGroupBox("SUMMARIZER — events")
+        self._event_box.setStyleSheet(_group_style(_BLUE, _BLUE))
+        ev_inner = QVBoxLayout(self._event_box)
+        ev_inner.setContentsMargins(4, 4, 4, 4)
+        self._event_edit = QTextEdit()
+        self._event_edit.setReadOnly(True)
+        ev_inner.addWidget(self._event_edit)
+        layout.addWidget(self._event_box, 1)
+
+        return w
+
+    # ── Public update methods (called by FirmDisplay) ─────────────────────────
+
+    def set_header(self, task: str) -> None:
+        display = task if len(task) <= 110 else task[:107] + "…"
+        self._header.setText(f"AI Firm  ·  {display}")
+
+    def update_manager(self, lines: list[str], mode: str) -> None:
+        color = _MODE_COLORS.get(mode, _CYAN)
+        if mode.startswith("PHASE"):
+            color = _GREEN
+        self._manager_box.setTitle(f"MANAGER — {mode}")
+        self._manager_box.setStyleSheet(_group_style(color, color))
+        self._manager_edit.setPlainText("\n".join(lines))
+        sb = self._manager_edit.verticalScrollBar()
+        if mode in ("REVIEWING", "DELIBERATING"):
+            sb.setValue(sb.maximum())
+        else:
+            sb.setValue(0)
+
+    def append_rejector(self, html_line: str) -> None:
+        self._rejector_box.setVisible(True)
+        _append_html(self._rejector_edit, html_line)
+
+    def append_recruiter(self, html_line: str) -> None:
+        _append_html(self._recruiter_edit, html_line)
+
+    def append_event(self, html_line: str) -> None:
+        _append_html(self._event_edit, html_line)
+
+    def set_gate(self, decision: str, detail: str) -> None:
+        color = _DECISION_COLORS.get(decision, _FG)
+        self._gate_label.setVisible(True)
+        self._gate_label.setText(f"GATE  —  {decision}   {detail}")
+        self._gate_label.setStyleSheet(
+            f"color: {color}; padding: 3px 10px;"
+            f" border: 1px solid {color}; border-radius: 4px;"
+        )
+
+    def update_summarizer_title(self, status: str) -> None:
+        title = f"SUMMARIZER — {status}" if status else "SUMMARIZER — events"
+        self._event_box.setTitle(title)
+
+    def add_worker(self, role: dict) -> None:
+        card = WorkerCard(role)
+        self._cards[role["role_id"]] = card
+        # Insert before the trailing stretch so cards stay left-aligned
+        pos = self._workers_layout.count() - 1
+        self._workers_layout.insertWidget(pos, card)
+
+    def append_worker(self, role_id: str, text: str) -> None:
+        card = self._cards.get(role_id)
+        if card:
+            card.append_text(text)
+
+    def set_worker_status(self, role_id: str, status: str) -> None:
+        card = self._cards.get(role_id)
+        if card:
+            card.set_status(status)
+
+    def remove_worker(self, role_id: str, status: str) -> None:
+        card = self._cards.pop(role_id, None)
+        if card:
+            card.set_status(status)
+            # Linger 1.8 s so the user can see the final status before it disappears
+            QTimer.singleShot(1800, card.deleteLater)
+
+
+# ── StartupDialog ─────────────────────────────────────────────────────────────
+
+class StartupDialog(QDialog):
+    """Collect task + workspace before the firm launches."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("AI Firm — New Task")
+        self.setMinimumWidth(560)
+        self.setModal(True)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(12)
+        layout.setContentsMargins(24, 24, 24, 24)
+
+        # Heading
+        heading = QLabel(
+            f'<span style="font-size:20px; color:{_CYAN}; font-weight:bold;">'
+            f'AI Firm</span>'
+        )
+        heading.setTextFormat(Qt.TextFormat.RichText)
+        heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(heading)
+
+        sub = QLabel("What would you like to build?")
+        sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sub.setStyleSheet(f"color: {_COMMENT}; font-size: 13px;")
+        layout.addWidget(sub)
+        layout.addSpacing(8)
+
+        # Task input (multiline so long prompts are comfortable)
+        lbl_task = QLabel("Task description")
+        lbl_task.setStyleSheet(f"color: {_FG}; font-weight: bold;")
+        layout.addWidget(lbl_task)
+
+        self._task_edit = QTextEdit()
+        self._task_edit.setPlaceholderText(
+            'e.g. "Build a Tkinter calculator with a history log"')
+        self._task_edit.setFixedHeight(90)
+        self._task_edit.setStyleSheet(
+            f"QTextEdit {{ background: {_SURFACE}; border: 1px solid {_COMMENT};"
+            f" border-radius: 4px; padding: 6px; color: {_FG}; }}"
+        )
+        layout.addWidget(self._task_edit)
+
+        # Workspace picker
+        lbl_ws = QLabel("Workspace directory  (files will be written here)")
+        lbl_ws.setStyleSheet(f"color: {_FG}; font-weight: bold;")
+        layout.addWidget(lbl_ws)
+
+        ws_row = QHBoxLayout()
+        self._ws_edit = QLineEdit()
+        self._ws_edit.setPlaceholderText("/path/to/project")
+        self._ws_edit.setText(str(Path.home() / "Desktop"))
+        ws_row.addWidget(self._ws_edit, 1)
+        browse_btn = QPushButton("Browse…")
+        browse_btn.clicked.connect(self._browse)
+        ws_row.addWidget(browse_btn)
+        layout.addLayout(ws_row)
+
+        # Error label
+        self._err = QLabel()
+        self._err.setStyleSheet(f"color: {_RED};")
+        self._err.setWordWrap(True)
+        self._err.setVisible(False)
+        layout.addWidget(self._err)
+
+        layout.addSpacing(8)
+
+        # Start button
+        self._start_btn = QPushButton("Start Firm")
+        self._start_btn.setStyleSheet(
+            f"QPushButton {{ background: {_BLUE}; color: {_BG}; font-weight: bold;"
+            f" font-size: 14px; padding: 9px 28px; border-radius: 6px; border: none; }}"
+            f"QPushButton:hover   {{ background: {_CYAN}; }}"
+            f"QPushButton:pressed {{ background: {_GREEN}; }}"
+        )
+        self._start_btn.clicked.connect(self._validate_and_accept)
+        layout.addWidget(self._start_btn, 0, Qt.AlignmentFlag.AlignCenter)
+
+    def _browse(self) -> None:
+        d = QFileDialog.getExistingDirectory(
+            self, "Select workspace", self._ws_edit.text())
+        if d:
+            self._ws_edit.setText(d)
+
+    def _validate_and_accept(self) -> None:
+        # Import here to avoid top-level circular-import risk
+        from core.workspace import check_safety
+
+        task = self._task_edit.toPlainText().strip()
+        if not task:
+            self._show_err("Please enter a task description.")
+            return
+
+        ws = Path(self._ws_edit.text().strip())
+        if not ws.exists():
+            self._show_err(f"Directory does not exist: {ws}")
+            return
+
+        safe, reason = check_safety(ws)
+        if not safe:
+            self._show_err(f"Unsafe workspace: {reason}")
+            return
+
+        self._err.setVisible(False)
+        self.accept()
+
+    def _show_err(self, msg: str) -> None:
+        self._err.setText(msg)
+        self._err.setVisible(True)
+
+    @property
+    def task(self) -> str:
+        return self._task_edit.toPlainText().strip()
+
+    @property
+    def workspace(self) -> Path:
+        return Path(self._ws_edit.text().strip())
+
+
+# ── FirmDisplay — public API (mirrors core/display.py) ───────────────────────
+
+class FirmDisplay:
+    """
+    Identical public interface to the terminal FirmDisplay in core/display.py.
+    Drives a FirmWindow instead of Rich Live.
+
+    Usage in main.py:
+        window = FirmWindow()
+        ui._window = window          # inject the window before start()
+        loop.create_task(run_firm(task, cwd))
+        with loop:
+            loop.run_forever()       # qasync drives both Qt and asyncio
+    """
+
+    def __init__(self) -> None:
+        self._window: FirmWindow | None = None
+        self._manager_lines: list[str] = []
+        self._manager_mode: str = "PLANNING"
+
+    # ── Lifecycle ─────────────────────────────────────────────────────────────
+
+    def start(self, task: str) -> None:
+        if self._window is None:
+            raise RuntimeError("FirmDisplay.start() called before _window was set")
+        self._window.set_header(task)
+        self._window.show()
+
+    def stop(self) -> None:
+        # Window stays open for post-run inspection; user closes it manually.
+        pass
+
+    def _refresh(self) -> None:
+        pass  # Qt redraws widgets automatically — no manual refresh
+
+    # ── Agent panels ──────────────────────────────────────────────────────────
+
+    def add_agent(self, role: dict) -> None:
+        disk_log.log_hire(role["role_id"], role["title"], role["model"])
+        if self._window:
+            self._window.add_worker(role)
+            self._window.append_recruiter(
+                f'<span style="color:{_COMMENT}">{_now()}</span>  '
+                f'<b><span style="color:{_GREEN}">HIRED</span></b>  '
+                f'{_html.escape(role["role_id"])}'
+            )
+
+    def append_agent(self, role_id: str, text: str) -> None:
+        if self._window:
+            self._window.append_worker(role_id, text)
+
+    def set_agent_status(self, role_id: str, status: str) -> None:
+        if self._window:
+            self._window.set_worker_status(role_id, status)
+
+    def close_agent(
+        self,
+        role_id: str,
+        role: dict,
+        output: str,
+        sandbox_result: dict | None = None,
+        status: Literal["DONE", "FAILED", "REVISION"] = "DONE",
+    ) -> None:
+        save_path = disk_log.save_agent(role, output, sandbox_result)
+        if status == "DONE":
+            disk_log.log_complete(role_id)
+            color, label = _GREEN, "DONE"
+        else:
+            disk_log.log_fire(role_id, status)
+            color, label = _RED, status
+        if self._window:
+            self._window.remove_worker(role_id, status)
+            self._window.append_recruiter(
+                f'<span style="color:{_COMMENT}">{_now()}</span>  '
+                f'<b><span style="color:{color}">{label}</span></b>  '
+                f'{_html.escape(role_id)}'
+                f'  <span style="color:{_COMMENT}">→ {save_path.parent.name}</span>'
+            )
+
+    # ── Other panels ──────────────────────────────────────────────────────────
+
+    def log_recruiter(self, message: str) -> None:
+        if self._window:
+            self._window.append_recruiter(
+                f'<span style="color:{_COMMENT}">{_now()}</span>  '
+                f'{_rich_to_html(message)}'
+            )
+
+    def set_manager(self, text: str, mode: str = "PLANNING") -> None:
+        self._manager_mode = mode
+        if text:
+            self._manager_lines = text.splitlines()[-300:]
+        if self._window:
+            self._window.update_manager(self._manager_lines, mode)
+
+    def log_rejector(self, phase: str, decision: str, feedback: str) -> None:
+        colors = {
+            "APPROVED": _GREEN, "MODIFY": _YELLOW,
+            "REJECT": _RED,     "PASS": _COMMENT,
+        }
+        color = colors.get(decision, _FG)
+        if self._window:
+            self._window.append_rejector(
+                f'<span style="color:{_COMMENT}">{_now()}</span>  '
+                f'<b><span style="color:{color}">{_html.escape(decision)}</span></b>  '
+                f'<span style="color:{_COMMENT}">[{_html.escape(phase)}]</span>  '
+                f'{_html.escape(feedback[:400])}'
+            )
+
+    def set_gate(self, decision: str, detail: str = "") -> None:
+        if self._window:
+            self._window.set_gate(decision, detail)
+
+    def log_event(self, message: str) -> None:
+        if self._window:
+            self._window.append_event(
+                f'<span style="color:{_COMMENT}">{_now()}</span>  '
+                f'{_rich_to_html(message)}'
+            )
+
+    def set_summarizer(self, status: str) -> None:
+        if self._window:
+            self._window.update_summarizer_title(status)
+
+
+# ── Singleton — mirrors core/display.py's `ui` ───────────────────────────────
+ui = FirmDisplay()
