@@ -1,0 +1,147 @@
+"""
+Two-agent deliberation chamber: Product Champion + Technical Perfectionist.
+Different models to ensure genuine cognitive diversity, not echo-chamber agreement.
+Runs until both agents output their CONSENSUS label in the same round (max 8 rounds).
+Each non-final round requires proposing at least one new "what if" alternative.
+"""
+import asyncio
+from core.ollama_client import chat, load_prompt
+
+MODEL_PRODUCT = "llama3.3:70b"
+MODEL_TECH    = "qwen2.5-coder:32b"
+MAX_ROUNDS    = 8
+
+_PRODUCT_SYSTEM = load_prompt("product_champion")
+_TECH_SYSTEM    = load_prompt("tech_perfectionist")
+
+
+async def _speak(
+    system: str,
+    model: str,
+    task: str,
+    plan: str,
+    transcript: str,
+    scenarios: str,
+    research: str,
+    round_num: int,
+    force_final: bool,
+) -> str:
+    content = f"## Task\n{task}\n\n## Current Plan\n{plan}\n\n"
+    if scenarios:
+        content += f"## Seed Approaches (you may propose new ones beyond these)\n{scenarios}\n\n"
+    if research:
+        content += f"## Competitor Research\n{research}\n\n"
+    if transcript:
+        content += f"## Discussion So Far\n{transcript}\n\n"
+
+    if force_final:
+        content += (
+            "Final round — the discussion must now converge. "
+            "Begin your response with your CONSENSUS label (`PRODUCT CONSENSUS:` or `TECH CONSENSUS:`), "
+            "then list the definitive requirements that must be added to the plan."
+        )
+    elif round_num == 1 and scenarios:
+        content += (
+            "Round 1: Pick your preferred design direction from the seed approaches, or propose a new one "
+            "not in the seeds. State the specific requirements your preferred direction implies."
+        )
+    else:
+        content += (
+            "First: propose at least one 'what if we did X instead?' alternative that has not yet been "
+            "considered in the discussion. Then respond to the prior discussion and refine your position.\n\n"
+            "When you are ready to converge, begin your response with your CONSENSUS label "
+            "(`PRODUCT CONSENSUS:` or `TECH CONSENSUS:`) and list the definitive requirements."
+        )
+
+    return await chat(model, system, [{"role": "user", "content": content}])
+
+
+async def deliberate(
+    task: str,
+    plan: str,
+    scenarios: str = "",
+    research: str = "",
+    on_round: callable = None,   # optional async callback(round, speaker, text) for display
+) -> str:
+    """
+    Run back-and-forth rounds between Product Champion and Technical Perfectionist.
+    Stops when both agents output their CONSENSUS label in the same round,
+    or when MAX_ROUNDS is reached (last round forces convergence).
+    Returns the full transcript string for the Manager to incorporate.
+    """
+    transcript_parts: list[str] = []
+    force_final = False
+
+    for r in range(1, MAX_ROUNDS + 1):
+        prior = "\n\n".join(transcript_parts)
+
+        product_text, tech_text = await asyncio.gather(
+            _speak(_PRODUCT_SYSTEM, MODEL_PRODUCT, task, plan, prior, scenarios, research, r, force_final),
+            _speak(_TECH_SYSTEM,    MODEL_TECH,    task, plan, prior, scenarios, research, r, force_final),
+        )
+
+        transcript_parts.append(f"### Round {r} — Product Champion\n{product_text}")
+        transcript_parts.append(f"### Round {r} — Technical Perfectionist\n{tech_text}")
+
+        if on_round:
+            await on_round(r, "Product Champion", product_text)
+            await on_round(r, "Technical Perfectionist", tech_text)
+
+        # Natural convergence — both agents reached consensus this round
+        if "PRODUCT CONSENSUS:" in product_text and "TECH CONSENSUS:" in tech_text:
+            break
+
+        # One round before cap: force final so agents know to converge next
+        if r == MAX_ROUNDS - 1:
+            force_final = True
+
+    return "\n\n".join(transcript_parts)
+
+
+async def review_phase(
+    task: str,
+    plan: str,
+    phase: int,
+    worker_results: list[dict],
+    verification_report: list[dict],
+    on_review: callable = None,
+) -> tuple[str, str]:
+    """
+    One-pass chamber quality review of a completed phase.
+    Both agents run in parallel. Each outputs [PHASE_OK] or [PHASE_ISSUES: ...].
+    Returns (product_verdict, tech_verdict) — full text from each agent.
+    """
+    # Build evidence summary
+    results_text = "\n\n".join(
+        f"### {r['role_id']} ({r.get('title', '')})\n{r.get('output', '')}"
+        for r in worker_results
+    )
+    verify_text = "\n\n".join(
+        f"### {v['file']}\nChecks: {' | '.join(v.get('checks', []))}\n"
+        f"```\n{v.get('content', '')[:2000]}\n```"
+        for v in verification_report
+    ) if verification_report else "(no verification data)"
+
+    content = (
+        f"## Task\n{task}\n\n"
+        f"## Plan — Phase {phase} milestone\n{plan}\n\n"
+        f"## What was built\n{results_text}\n\n"
+        f"## File verification\n{verify_text}\n\n"
+        f"Review Phase {phase}'s output against the plan's milestone. "
+        f"If all milestone deliverables are present, tests pass, and there are no obvious bugs: "
+        f"output `[PHASE_OK]` followed by one sentence confirming. "
+        f"If anything is missing, broken, or incomplete: "
+        f"output `[PHASE_ISSUES: <specific problems>]` — be precise about what file or feature is wrong."
+    )
+    messages = [{"role": "user", "content": content}]
+
+    product_text, tech_text = await asyncio.gather(
+        chat(MODEL_PRODUCT, _PRODUCT_SYSTEM, messages),
+        chat(MODEL_TECH,    _TECH_SYSTEM,    messages),
+    )
+
+    if on_review:
+        await on_review("Product Champion", product_text)
+        await on_review("Technical Perfectionist", tech_text)
+
+    return product_text, tech_text

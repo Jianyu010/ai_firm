@@ -1,0 +1,288 @@
+import asyncio
+import os
+from pathlib import Path
+
+import httpx
+
+from core.ollama_client import chat_with_tools
+from core.sandbox import get_workspace
+
+# ── Tool definitions (sent to model as JSON schema) ───────────────────────────
+
+_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": (
+                "Write a source file to the project workspace. "
+                "Use this to create or overwrite .py, .html, .css, .json, .md, or any other file."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative path within the workspace, e.g. 'calculator.py' or 'src/main.py'",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Full file content to write.",
+                    },
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read an existing file from the project workspace.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative path within the workspace.",
+                    },
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_files",
+            "description": "List all files currently in the project workspace.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_python",
+            "description": (
+                "Execute a Python snippet in the workspace directory and return stdout + stderr. "
+                "Use this to verify code works, run tests, or check imports."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "description": "Python code to execute.",
+                    },
+                    "timeout": {
+                        "type": "integer",
+                        "description": "Timeout in seconds (default 30).",
+                    },
+                },
+                "required": ["code"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "shell",
+            "description": (
+                "Run a shell command in the workspace directory. "
+                "Use for pip install, creating directories, running scripts, etc."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "Shell command to run.",
+                    },
+                    "timeout": {
+                        "type": "integer",
+                        "description": "Timeout in seconds (default 30).",
+                    },
+                },
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch_url",
+            "description": (
+                "Fetch the content of a URL and return the response text. "
+                "Use for downloading data, reading documentation, or scraping web content."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "The URL to fetch.",
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "description": "Truncate response to this many characters (default 8000).",
+                    },
+                },
+                "required": ["url"],
+            },
+        },
+    },
+]
+
+
+# ── Tool executor ─────────────────────────────────────────────────────────────
+
+async def _execute_tool(name: str, args: dict, workspace: Path, files_written: list[str]) -> str:
+    if name == "write_file":
+        rel = args.get("path", "").lstrip("/")
+        dest = (workspace / rel).resolve()
+        # Safety: must stay inside workspace
+        if not str(dest).startswith(str(workspace)):
+            return f"ERROR: path '{rel}' escapes the workspace."
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(args.get("content", ""))
+        files_written.append(rel)
+        return f"Written: {rel} ({len(args.get('content',''))} chars)"
+
+    if name == "read_file":
+        rel = args.get("path", "").lstrip("/")
+        dest = (workspace / rel).resolve()
+        if not dest.exists():
+            return f"ERROR: {rel} does not exist."
+        return dest.read_text()
+
+    if name == "list_files":
+        files = sorted(
+            str(p.relative_to(workspace))
+            for p in workspace.rglob("*")
+            if p.is_file() and ".aifirm" not in p.parts
+        )
+        return "\n".join(files) if files else "(empty)"
+
+    if name == "run_python":
+        code = args.get("code", "")
+        timeout = int(args.get("timeout", 30))
+        proc = await asyncio.create_subprocess_exec(
+            "python3", "-c", code,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=str(workspace),
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.communicate()
+            return f"TIMEOUT after {timeout}s"
+        out = stdout_b.decode().strip()
+        err = stderr_b.decode().strip()
+        parts = [f"exit {proc.returncode}"]
+        if out:
+            parts.append(f"stdout:\n{out[:800]}")
+        if err:
+            parts.append(f"stderr:\n{err[:800]}")
+        return "\n".join(parts)
+
+    if name == "shell":
+        command = args.get("command", "")
+        timeout = int(args.get("timeout", 30))
+        proc = await asyncio.create_subprocess_shell(
+            command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=str(workspace),
+        )
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.communicate()
+            return f"TIMEOUT after {timeout}s"
+        out = stdout_b.decode().strip()
+        err = stderr_b.decode().strip()
+        parts = [f"exit {proc.returncode}"]
+        if out:
+            parts.append(f"stdout:\n{out[:800]}")
+        if err:
+            parts.append(f"stderr:\n{err[:800]}")
+        return "\n".join(parts)
+
+    if name == "fetch_url":
+        url = args.get("url", "")
+        max_chars = int(args.get("max_chars", 8000))
+        try:
+            async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+                resp = await client.get(url, headers={"User-Agent": "Mozilla/5.0"})
+            return f"HTTP {resp.status_code}\n{resp.text[:max_chars]}"
+        except Exception as e:
+            return f"ERROR fetching {url}: {e}"
+
+    return f"ERROR: unknown tool '{name}'"
+
+
+# ── Public API ────────────────────────────────────────────────────────────────
+
+async def execute(role: dict, prior_outputs: list[dict] | None = None, on_tool_call=None) -> dict:
+    """
+    Run a worker role using the tool-calling agent loop.
+    Returns the role dict enriched with 'output', 'files_written', and 'sandbox' keys.
+    on_tool_call: optional async (name, args) -> None for display updates.
+    """
+    workspace = get_workspace()
+    if workspace is None:
+        workspace = Path.cwd()
+
+    files_written: list[str] = []
+
+    system = (
+        f"{role['backstory']}\n\n"
+        f"## Your Deliverable\n{role['output_format']}\n\n"
+        f"## Workspace\n"
+        f"Project directory: `{workspace}`\n"
+        f"Use the provided tools to write source files, read existing files, and verify your work. "
+        f"Call write_file to create each deliverable. "
+        f"Call run_python or shell to verify it works. "
+        f"When you are satisfied, respond with a brief summary of what you produced."
+    )
+
+    content = role["task"]
+    if prior_outputs:
+        context_blocks = "\n\n".join(
+            f"### From: {p['title']} ({p['role_id']})\n{p['output']}"
+            for p in prior_outputs
+        )
+        content = (
+            f"## Context — outputs from prior agents\n\n"
+            f"{context_blocks}\n\n"
+            f"---\n\n"
+            f"## Your Task\n\n{content}"
+        )
+
+    messages = [{"role": "user", "content": content}]
+
+    async def executor(name: str, args: dict) -> str:
+        return await _execute_tool(name, args, workspace, files_written)
+
+    final_text, _ = await chat_with_tools(
+        model=role["model"],
+        system=system,
+        messages=messages,
+        tools=_TOOLS,
+        tool_executor=executor,
+        on_tool_call=on_tool_call,
+    )
+
+    sandbox_result = {
+        "ran": len(files_written) > 0,
+        "exit_code": 0,
+        "stdout": "",
+        "stderr": "",
+        "files_created": files_written,
+    }
+
+    return {**role, "output": final_text, "sandbox": sandbox_result}

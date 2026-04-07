@@ -1,0 +1,4 @@
+#!/usr/bin/env zsh
+export NO_PROXY="localhost,127.0.0.1"
+export no_proxy="localhost,127.0.0.1"
+exec /Users/jianyulong/.pyenv/shims/python3 /Users/jianyulong/Desktop/AI_firm/main.py "$@"
