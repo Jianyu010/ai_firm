@@ -1,11 +1,41 @@
+import json as _json
+
 from core.ollama_client import chat, load_prompt
 from core.blackboard import read as read_blackboard
+from core import firm_memory
+from core.models import get_model
 
-MODEL = "llama3.3:70b"
 _SYSTEM = load_prompt("manager")
 
+# Framing injected into every execution-phase call so the moderate model does
+# not re-plan or improvise outside the Briefing Package.
+_EXECUTION_FRAMING = (
+    "## Execution Phase Framing\n"
+    "The planning phase was conducted at a higher capability level. "
+    "Your role is faithful execution, not re-planning. "
+    "If you encounter a situation not covered by the plan or a tripwire condition, "
+    "do not improvise — escalate.\n\n"
+)
 
-async def plan(task: str, workspace_scan: dict | None = None) -> str:
+
+def _with_constitution(base_system: str) -> str:
+    """Prefix the task constitution to a system prompt when one is active."""
+    constitution = firm_memory.get_constitution()
+    if not constitution:
+        return base_system
+    return f"## Task Constitution (read-only — do not modify)\n{constitution}\n\n---\n\n{base_system}"
+
+
+def _execution_system(base_system: str) -> str:
+    """Add execution framing + constitution to a system prompt."""
+    return _with_constitution(_EXECUTION_FRAMING + base_system)
+
+
+# ---------------------------------------------------------------------------
+# Planning phase — runs on the strongest model (tier 1)
+# ---------------------------------------------------------------------------
+
+async def plan(task: str, workspace_scan: dict | None = None, firm_context: str = "") -> str:
     """Given a user task, produce a structured plan."""
     blackboard = read_blackboard()
 
@@ -39,12 +69,13 @@ async def plan(task: str, workspace_scan: dict | None = None) -> str:
             "content": (
                 f"## Current Blackboard\n{blackboard}\n\n"
                 f"{workspace_section}\n"
+                f"{firm_context}"
                 f"## Task\n{task}\n\n"
                 "Assess the workspace, declare the project mode, then produce a plan."
             ),
         }
     ]
-    return await chat(MODEL, _SYSTEM, messages)
+    return await chat(get_model("manager"), _with_constitution(_SYSTEM), messages)
 
 
 async def refine(task: str, plan: str, deliberation: str, exploration_report: str = "") -> str:
@@ -67,11 +98,69 @@ async def refine(task: str, plan: str, deliberation: str, exploration_report: st
             ),
         }
     ]
-    return await chat(MODEL, _SYSTEM, messages)
+    return await chat(get_model("manager"), _with_constitution(_SYSTEM), messages)
 
+
+_BRIEFING_SYSTEM = (
+    "You are a senior technical architect completing the planning phase of a software project. "
+    "Your job is to produce a structured Briefing Package that the execution manager will use "
+    "to faithfully carry out this plan. Be specific and honest — the briefing is a contract.\n\n"
+    "Output valid JSON matching exactly this schema:\n"
+    "{\n"
+    '  "rationale": "Why these design choices were made; what alternatives were rejected and why.",\n'
+    '  "tripwires": ["Condition that would invalidate this plan and require escalation", ...],\n'
+    '  "open_questions": ["Unresolved issue the chamber could not settle", ...],\n'
+    '  "summon_budget": <integer between 1 and 5>\n'
+    "}\n\n"
+    "summon_budget is how many times the strong planning model may be recalled during execution "
+    "(each recall is expensive — be conservative but realistic). "
+    "tripwires should be concrete and checkable, not vague. "
+    "Output ONLY the JSON object, no preamble."
+)
+
+
+async def produce_briefing_package(task: str, plan: str) -> dict:
+    """Produce the Briefing Package at the end of planning. Runs on the strong model.
+
+    Returns a dict with keys: rationale, tripwires, open_questions, summon_budget.
+    Falls back to safe defaults if the model outputs malformed JSON.
+    """
+    messages = [
+        {
+            "role": "user",
+            "content": (
+                f"## Task\n{task}\n\n"
+                f"## Final Plan\n{plan}\n\n"
+                "Produce the Briefing Package JSON now."
+            ),
+        }
+    ]
+    raw = await chat(get_model("manager"), _BRIEFING_SYSTEM, messages)
+
+    # Parse JSON — strip markdown fences if present
+    import re as _re
+    match = _re.search(r"\{.*\}", raw, _re.DOTALL)
+    if match:
+        try:
+            return _json.loads(match.group())
+        except _json.JSONDecodeError:
+            pass
+
+    # Safe fallback
+    return {
+        "rationale": raw[:500],
+        "tripwires": [],
+        "open_questions": [],
+        "summon_budget": 2,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Execution phase — runs on the moderate model (tier 2)
+# ---------------------------------------------------------------------------
 
 async def replan(task: str, revision_feedback: str) -> str:
-    """Re-plan after a NEEDS_REVISION gate decision."""
+    """Re-plan after a NEEDS_REVISION gate decision. Runs on the execution model."""
     blackboard = read_blackboard()
     messages = [
         {
@@ -79,12 +168,18 @@ async def replan(task: str, revision_feedback: str) -> str:
             "content": (
                 f"## Current Blackboard\n{blackboard}\n\n"
                 f"## Original Task\n{task}\n\n"
-                f"## Revision Feedback\n{revision_feedback}\n\n"
-                "Produce a revised plan addressing the feedback."
+                f"## Gate Revision Feedback\n{revision_feedback}\n\n"
+                "Produce a revised plan that addresses every specific issue in the Gate feedback.\n\n"
+                "IMPORTANT: Your plan MUST contain a section exactly like this:\n\n"
+                "## REVISION DELTA — DO NOT SUMMARIZE\n"
+                "List each specific issue from the Gate feedback as a numbered item. "
+                "For each item, name the file and the exact fix required. "
+                "Workers will receive this section verbatim — be precise.\n\n"
+                "Then include the full plan structure below the REVISION DELTA section."
             ),
         }
     ]
-    return await chat(MODEL, _SYSTEM, messages)
+    return await chat(get_model("manager_execution"), _execution_system(_SYSTEM), messages)
 
 
 _README_SYSTEM = """You are a senior technical writer and project manager. Write thorough, user-friendly README files in Markdown.
@@ -109,7 +204,6 @@ async def write_readme(
     workspace_scan: dict | None = None,
 ) -> str:
     """Generate a thorough README.md for the completed project."""
-    # Build file list from actual workspace scan (preferred) or worker reports
     if workspace_scan and workspace_scan.get("has_existing_files"):
         file_list = "\n".join(f"  {f}" for f in workspace_scan.get("file_list", []))
         tech_stack = workspace_scan.get("tech_stack", "")
@@ -146,7 +240,33 @@ async def write_readme(
             ),
         }
     ]
-    return await chat(MODEL, _README_SYSTEM, messages)
+    return await chat(get_model("manager_execution"), _README_SYSTEM, messages)
+
+
+_TARGETED_ASSIST_SYSTEM = (
+    "You are a senior software architect providing targeted debugging assistance. "
+    "A worker agent has failed automated code verification multiple times with the same error. "
+    "Provide ONE concrete, actionable implementation fix — not a plan, not an overview. "
+    "Name the exact function to change, the exact import to add, or the exact API to use. "
+    "Limit your response to 200 words."
+)
+
+
+async def targeted_assist(role_title: str, error: str, code_summary: str) -> str:
+    """Single focused Manager call when a worker exhausts its verify-revise loop."""
+    messages = [
+        {
+            "role": "user",
+            "content": (
+                f"Worker role: {role_title}\n\n"
+                f"Verification error (exact trace):\n{error}\n\n"
+                f"Worker's last output summary:\n{code_summary}\n\n"
+                "Provide a concrete implementation hint to fix this specific error. "
+                "Do not rewrite the plan. Give the exact fix — function name, line pattern, import, or API call."
+            ),
+        }
+    ]
+    return await chat(get_model("manager_execution"), _TARGETED_ASSIST_SYSTEM, messages)
 
 
 async def review(
@@ -194,4 +314,125 @@ async def review(
             ),
         }
     ]
-    return await chat(MODEL, _SYSTEM, messages)
+    return await chat(get_model("manager_execution"), _execution_system(_SYSTEM), messages)
+
+
+# ---------------------------------------------------------------------------
+# Summon machinery
+# ---------------------------------------------------------------------------
+
+_ESCALATION_PACKET_SYSTEM = (
+    "You are an execution manager who is stuck and needs to escalate to the planning council. "
+    "Produce an Escalation Packet that clearly explains the deadlock. "
+    "Output valid JSON matching exactly this schema:\n"
+    "{\n"
+    '  "relevant_plan_section": "Exact quote or summary of the plan section that is blocked",\n'
+    '  "unmet_acceptance_criteria": ["criterion that is not yet met", ...],\n'
+    '  "delta_log": "What changed (or did not change) across revision cycles",\n'
+    '  "manager_hypothesis": "Your specific, falsifiable theory of why the plan is stuck"\n'
+    "}\n\n"
+    "manager_hypothesis MUST be specific and non-trivial. "
+    "Vague answers like 'workers are not following instructions' will be rejected. "
+    "Output ONLY the JSON object."
+)
+
+
+async def produce_escalation_packet(
+    task: str,
+    plan: str,
+    gate_feedback: str,
+    worker_results: list[dict],
+    revision_count: int,
+) -> dict:
+    """Execution manager builds an Escalation Packet before a summon can be approved."""
+    worker_summaries = "\n".join(
+        f"- {r['role_id']}: {r.get('output', '')[:200]}" for r in worker_results[-5:]
+    )
+    messages = [
+        {
+            "role": "user",
+            "content": (
+                f"## Task\n{task}\n\n"
+                f"## Plan\n{plan}\n\n"
+                f"## Gate Feedback (latest)\n{gate_feedback}\n\n"
+                f"## Last Worker Outputs\n{worker_summaries}\n\n"
+                f"## Revision Count\n{revision_count}\n\n"
+                "Produce the Escalation Packet JSON now."
+            ),
+        }
+    ]
+    raw = await chat(get_model("manager_execution"), _ESCALATION_PACKET_SYSTEM, messages)
+
+    import re as _re
+    match = _re.search(r"\{.*\}", raw, _re.DOTALL)
+    if match:
+        try:
+            return _json.loads(match.group())
+        except _json.JSONDecodeError:
+            pass
+
+    return {
+        "relevant_plan_section": "(parse failed)",
+        "unmet_acceptance_criteria": [gate_feedback[:200]],
+        "delta_log": f"Stuck after {revision_count} revisions",
+        "manager_hypothesis": raw[:300],
+    }
+
+
+_RESOLUTION_SYSTEM = (
+    "You are being consulted on a specific escalated issue from the execution manager. "
+    "Do not re-evaluate the overall plan unless a tripwire condition is met. "
+    "Focus only on resolving the specific escalation described.\n\n"
+    "Output valid JSON matching exactly this schema:\n"
+    "{\n"
+    '  "decision": "What should be done to unblock execution",\n'
+    '  "updated_rationale": "Did the original plan hold? What changed and why?",\n'
+    '  "updated_tripwires": ["Any new failure modes or conditions identified", ...],\n'
+    '  "handback": "Explicit instruction: Manager may now proceed with X."\n'
+    "}\n\n"
+    "Output ONLY the JSON object."
+)
+
+
+async def resolve_escalation(
+    task: str,
+    plan: str,
+    briefing_package: dict,
+    escalation_packet: dict,
+) -> dict:
+    """Strong model (tier 1) resolves an escalated deadlock. Returns a Resolution Artifact."""
+    messages = [
+        {
+            "role": "user",
+            "content": (
+                f"## Task\n{task}\n\n"
+                f"## Plan\n{plan}\n\n"
+                f"## Original Briefing Package\n"
+                f"Rationale: {briefing_package.get('rationale', '')}\n"
+                f"Tripwires: {briefing_package.get('tripwires', [])}\n"
+                f"Open Questions: {briefing_package.get('open_questions', [])}\n\n"
+                f"## Escalation Packet\n"
+                f"Relevant Plan Section: {escalation_packet.get('relevant_plan_section', '')}\n"
+                f"Unmet Criteria: {escalation_packet.get('unmet_acceptance_criteria', [])}\n"
+                f"Delta Log: {escalation_packet.get('delta_log', '')}\n"
+                f"Manager Hypothesis: {escalation_packet.get('manager_hypothesis', '')}\n\n"
+                "Produce the Resolution Artifact JSON now."
+            ),
+        }
+    ]
+    raw = await chat(get_model("manager"), _RESOLUTION_SYSTEM, messages)
+
+    import re as _re
+    match = _re.search(r"\{.*\}", raw, _re.DOTALL)
+    if match:
+        try:
+            return _json.loads(match.group())
+        except _json.JSONDecodeError:
+            pass
+
+    return {
+        "decision": raw[:400],
+        "updated_rationale": "(parse failed)",
+        "updated_tripwires": [],
+        "handback": raw[:200],
+    }

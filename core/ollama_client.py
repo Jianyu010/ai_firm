@@ -10,11 +10,44 @@ os.environ.setdefault("NO_PROXY", "localhost,127.0.0.1")
 
 _client = ollama.AsyncClient(host="http://127.0.0.1:11434")
 
+# KV-cache size per model. Keeps VRAM usage predictable and allows concurrent
+# model loading. Values chosen to comfortably cover the heaviest inputs this
+# app produces (~12–16K tokens for a full deliberation transcript + plan).
+_CTX: dict[str, int] = {
+    "Qwen3.5:122b":          32768,
+    "llama3.3:70b":          16384,
+    "llama3:70b":            16384,
+    "qwen2.5-coder:32b":     16384,
+    "llama3.1:8b":            8192,
+    "llama3.2-vision:latest": 8192,
+    "moondream:latest":       4096,
+}
+
+
+def get_ctx_map() -> dict[str, int]:
+    """Return a copy of the current context-size map."""
+    return dict(_CTX)
+
+
+def update_ctx_map(new_entries: dict[str, int]) -> None:
+    """Merge *new_entries* into the context-size map (additive)."""
+    _CTX.update(new_entries)
+
+
+async def list_installed_models() -> set[str]:
+    """Return the set of model names currently installed in Ollama."""
+    try:
+        response = await _client.list()
+        return {m.model for m in response.models}
+    except Exception:
+        return set()  # if unreachable, don't filter — let Ollama report missing at call time
+
 
 async def chat(model: str, system: str, messages: list[dict]) -> str:
     """Single async call to Ollama. Returns the response text."""
     full_messages = [{"role": "system", "content": system}] + messages
-    response = await _client.chat(model=model, messages=full_messages, keep_alive=-1)
+    options = {"num_ctx": _CTX.get(model, 8192)}
+    response = await _client.chat(model=model, messages=full_messages, keep_alive=-1, options=options)
     return response.message.content
 
 
@@ -69,9 +102,10 @@ async def chat_with_tools(
     """
     history = list(messages)
     full_messages = [{"role": "system", "content": system}] + history
+    options = {"num_ctx": _CTX.get(model, 8192)}
 
     for _ in range(max_iterations):
-        response = await _client.chat(model=model, messages=full_messages, tools=tools, keep_alive=-1)
+        response = await _client.chat(model=model, messages=full_messages, tools=tools, keep_alive=-1, options=options)
         msg = response.message
         content = msg.content or ""
 

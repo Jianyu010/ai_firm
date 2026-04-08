@@ -1,5 +1,7 @@
 import ast
 import asyncio
+import os
+import sys
 from typing import Annotated
 import operator
 from pathlib import Path
@@ -11,10 +13,13 @@ from agents import manager, recruiter, worker, summarizer as summarizer_agent, r
 from agents import secretary as secretary_agent
 from agents import scenario_explorer as scenario_explorer_agent
 from agents import researcher as researcher_agent
+from agents import router as router_agent
+from agents import consult as consult_agent
 from core import logger as disk_log
+from core import firm_memory
 from core.display import ui
-from core.models import compute_allowed_models
-from core.ollama_client import chat, load_prompt
+from core.models import compute_allowed_models, get_tool_capable, get_model
+from core.ollama_client import chat, load_prompt, list_installed_models
 
 
 # ---------------------------------------------------------------------------
@@ -25,6 +30,7 @@ class FirmState(TypedDict):
     task: str
     workspace: str          # absolute path — workers write files here
     workspace_scan: dict    # existing file summary for Manager assessment
+    tier: str               # "DIRECT" | "CONSULT" | "BUILD" — set by router
     plan: str
     roles: list[dict]
     worker_results: Annotated[list[dict], operator.add]
@@ -41,11 +47,72 @@ class FirmState(TypedDict):
     revision_count: int
     rejector_plan_count: int   # plan challenge counter (drives pressure escalation)
     events: Annotated[list[str], operator.add]
+    # ── Memory & goal backbone ─────────────────────────────────────────────
+    constitution: str          # written once at task start, never modified
+    obstacle_retry_count: int  # resets per phase, increments on worker failure
+    last_obstacle_type: str    # "LOGIC" | "ENVIRONMENT" | "SCOPE"
+    # ── Per-worker verify loop ─────────────────────────────────────────────
+    per_worker_verify: dict    # role_id → {"passed": bool, "error": str}
+    worker_revision_counts: dict  # role_id → number of revise attempts
+    # ── Drop & Summon ──────────────────────────────────────────────────────
+    briefing_package: dict     # produced by strong model at end of planning
+    summon_budget: int         # how many strong-model summons remain
+    summons_used: int          # total summons consumed this task
 
 
 # ---------------------------------------------------------------------------
 # Nodes
 # ---------------------------------------------------------------------------
+
+async def router_node(state: FirmState) -> dict:
+    """
+    First node in the graph. Classifies the task into DIRECT / CONSULT / BUILD.
+    DIRECT tasks are answered inline here without entering the planning pipeline.
+    """
+    ui.log_event("[bold cyan]Router[/bold cyan] classifying task...")
+    tier = await router_agent.classify(state["task"], state.get("workspace_scan", {}))
+    ui.log_event(f"[cyan]Router[/cyan] → {tier}")
+
+    if tier == "DIRECT":
+        answer = await chat(
+            get_model("router"),
+            "Answer the following question concisely and clearly.",
+            [{"role": "user", "content": state["task"]}],
+        )
+        ui.set_manager(answer, mode="DIRECT ANSWER")
+        ui.log_event("[cyan]Direct[/cyan] answer shown — type to continue")
+
+    return {
+        "tier": tier,
+        "events": [f"Router classified task as {tier}"],
+    }
+
+
+def route_router(state: FirmState) -> str:
+    tier = state.get("tier", "BUILD")
+    if tier == "DIRECT":
+        return "end"
+    elif tier == "CONSULT":
+        return "consult"
+    return "manager_plan"
+
+
+async def consult_node(state: FirmState) -> dict:
+    """
+    Single-pass assessment for CONSULT-tier tasks.
+    Shows recommendation in the manager panel; user can reply to continue chatting or
+    say 'build it' to escalate — the conversation loop handles that naturally.
+    """
+    ui.log_event("[bold cyan]Consult[/bold cyan] running single-pass assessment...")
+    recommendation = await consult_agent.consult(state["task"], state.get("workspace_scan", {}))
+    ui.set_manager(recommendation, mode="CONSULTANT RECOMMENDATION")
+    ui.log_event("[cyan]Consult[/cyan] recommendation shown — reply or say 'build it' to proceed")
+    return {"tier": "CONSULT", "events": ["Consult: recommendation shown"]}
+
+
+def route_consult(state: FirmState) -> str:
+    return "manager_plan" if state.get("tier") == "BUILD" else "end"
+
 
 async def manager_plan_node(state: FirmState) -> dict:
     rev = state.get("revision_count", 0)
@@ -53,19 +120,36 @@ async def manager_plan_node(state: FirmState) -> dict:
     ui.log_event(f"[bold cyan]Manager[/bold cyan] planning ({label})...")
 
     # Compute allowed models once (on initial plan); revisions reuse existing list
-    allowed_models = state.get("allowed_models") or compute_allowed_models(budget_gb=75.0)
     if not state.get("allowed_models"):
-        model_names = ", ".join(m["name"] for m in allowed_models)
-        ui.log_event(f"[cyan]Models[/cyan] session budget: {model_names}")
+        allowed_models = compute_allowed_models()
+        # Filter to only models actually installed — avoids mid-run 404 errors
+        installed = await list_installed_models()
+        if installed:
+            allowed_models = [m for m in allowed_models if m["name"] in installed]
+        concurrent = [m["name"] for m in allowed_models if m.get("concurrent")]
+        on_demand  = [m["name"] for m in allowed_models if not m.get("concurrent")]
+        ui.log_event(f"[cyan]Models[/cyan] concurrent: {', '.join(concurrent)}")
+        if on_demand:
+            ui.log_event(f"[cyan]Models[/cyan] on-demand: {', '.join(on_demand)}")
+    else:
+        allowed_models = state["allowed_models"]
+
+    # Build firm memory context to inject into the initial plan
+    firm_context = ""
+    if rev == 0:
+        recent = firm_memory.read_firm_memory(n=10)
+        if recent:
+            firm_context = f"\n## Prior Run Learnings (firm memory)\n{recent}\n"
 
     if rev > 0:
         plan = await manager.replan(state["task"], state.get("gate_feedback", ""))
     else:
-        plan = await manager.plan(state["task"], state.get("workspace_scan"))
+        plan = await manager.plan(state["task"], state.get("workspace_scan"), firm_context=firm_context)
 
     ui.set_manager(plan, mode="PLANNING")
     ui.log_event(f"[cyan]Manager[/cyan] plan ready")
-    return {
+
+    updates: dict = {
         "plan": plan,
         "allowed_models": allowed_models,
         "roles": [],
@@ -73,36 +157,62 @@ async def manager_plan_node(state: FirmState) -> dict:
         "events": [f"Manager produced plan (revision {rev})"],
     }
 
+    # Initialise Drop & Summon fields on first plan only
+    if rev == 0 and not state.get("briefing_package"):
+        updates["briefing_package"] = {}
+        updates["summon_budget"] = 0
+        updates["summons_used"] = 0
 
-async def exploration_node(state: FirmState) -> dict:
-    """Scenario Explorer generates 3 alternative design seeds before the chamber opens."""
-    ui.log_event("[bold blue]Chamber[/bold blue] — Scenario Explorer seeding alternatives...")
-    report = await scenario_explorer_agent.explore(state["task"], state["plan"])
-    first_line = report.strip().splitlines()[0][:80] if report.strip() else ""
-    ui.log_event(f"[blue]Explorer[/blue] {first_line}")
-    return {
-        "exploration_report": report,
-        "events": ["Scenario Explorer seeded 3 alternative designs"],
-    }
+    # On initial plan: write task_memory.md and constitution
+    if rev == 0:
+        import uuid
+        session_id = uuid.uuid4().hex[:8].upper()
+        constitution = firm_memory.write_constitution(session_id, state["task"], plan)
+        ui.log_event("[cyan]Memory[/cyan] task constitution written")
+
+        # Estimate phase count from plan
+        phase_count = plan.count("### Phase") or plan.count("## Phase") or 1
+        firm_memory.write_task_memory(
+            goal=state["task"],
+            phase=1,
+            total_phases=phase_count,
+        )
+        ui.log_event("[cyan]Memory[/cyan] task_memory.md initialised")
+        updates["constitution"] = constitution
+
+    return updates
 
 
-async def research_node(state: FirmState) -> dict:
+async def explore_and_research_node(state: FirmState) -> dict:
     """
-    Product Champion researches competitors and similar products online.
-    Runs once before the main deliberation. Research findings are injected into
-    every chamber round so agents can argue for concrete differentiators.
+    Scenario Explorer and Product Champion Research run in parallel before the chamber.
+    Exploration seeds 3 design alternatives; Research gathers competitor insights.
+    Both write to independent state fields so there is no write conflict.
     """
-    ui.log_event("[bold blue]Chamber[/bold blue] — Product Champion researching competitors...")
-    report = await researcher_agent.research(
-        state["task"],
-        state["plan"],
-        scenarios=state.get("exploration_report", ""),
-    )
-    first_line = report.strip().splitlines()[0][:80] if report.strip() else ""
-    ui.log_event(f"[blue]Research[/blue] {first_line}")
+    ui.log_event("[bold blue]Chamber[/bold blue] — Scenario Explorer + Research running in parallel...")
+
+    async def _explore() -> str:
+        report = await scenario_explorer_agent.explore(state["task"], state["plan"])
+        lines = [l for l in report.strip().splitlines() if l.strip()]
+        approach_lines = [l for l in lines if l.startswith("## Approach") or l.startswith("# Approach")]
+        summary = ", ".join(l.replace("## ", "").replace("# ", "") for l in approach_lines[:3]) or "complete"
+        ui.log_event(f"[blue]Explorer[/blue] {summary}")
+        return report
+
+    async def _research() -> str:
+        # scenarios="" because exploration hasn't completed yet; runs concurrently
+        report = await researcher_agent.research(state["task"], state["plan"], scenarios="")
+        lines = [l for l in report.strip().splitlines() if l.strip()]
+        non_json = [l for l in lines if not l.startswith("{") and not l.startswith("[")]
+        summary = non_json[0][:100] if non_json else "complete"
+        ui.log_event(f"[blue]Research[/blue] {summary}")
+        return report
+
+    exp_report, res_report = await asyncio.gather(_explore(), _research())
     return {
-        "research_report": report,
-        "events": ["Product Champion completed competitor research"],
+        "exploration_report": exp_report,
+        "research_report": res_report,
+        "events": ["Scenario Explorer seeded 3 alternative designs", "Product Champion completed competitor research"],
     }
 
 
@@ -117,8 +227,11 @@ async def deliberation_node(state: FirmState) -> dict:
     ui.set_manager(state["plan"], mode="DELIBERATING")
 
     async def on_round(round_num: int, speaker: str, text: str) -> None:
-        first_line = text.strip().splitlines()[0][:80] if text.strip() else ""
-        ui.log_event(f"[blue]Chamber r{round_num}[/blue] [{speaker[:12]}] {first_line}")
+        # Count sentences/paragraphs as a proxy for substance
+        lines = [l for l in text.strip().splitlines() if l.strip()]
+        headings = [l for l in lines if l.startswith("#")]
+        summary = headings[0].lstrip("# ") if headings else f"{len(lines)} lines"
+        ui.log_event(f"[blue]Chamber r{round_num}[/blue] [{speaker[:12]}] {summary}")
 
     transcript = await assistant_managers.deliberate(
         task=state["task"],
@@ -138,24 +251,73 @@ async def deliberation_node(state: FirmState) -> dict:
     ui.set_manager(refined, mode="PLANNING")
     ui.log_event("[cyan]Manager[/cyan] plan refined after deliberation")
 
+    # Strong model produces the Briefing Package — rationale, tripwires, summon budget
+    ui.log_event("[cyan]Manager[/cyan] producing Briefing Package...")
+    briefing = await manager.produce_briefing_package(state["task"], refined)
+    budget = int(briefing.get("summon_budget", 2))
+    tripwires = briefing.get("tripwires", [])
+    ui.log_event(
+        f"[cyan]Briefing[/cyan] summon_budget={budget}, "
+        f"tripwires={len(tripwires)}, "
+        f"open_questions={len(briefing.get('open_questions', []))}"
+    )
+
     return {
         "plan": refined,
         "deliberation": transcript,
-        "events": ["Chamber deliberation complete", "Manager refined plan"],
+        "briefing_package": briefing,
+        "summon_budget": budget,
+        "summons_used": 0,
+        "events": ["Chamber deliberation complete", "Manager refined plan", "Briefing Package produced"],
     }
 
 
 PLAN_CONDENSE_THRESHOLD = 15  # lines above which the plan gets condensed
 
+# Qt frameworks support offscreen rendering; other GUI frameworks need import-only check
+_QT_FRAMEWORKS  = {"PySide6", "PyQt5", "PyQt6"}
+_GUI_FRAMEWORKS = {"tkinter", "wx", "kivy", "pygame", "pyglet"} | _QT_FRAMEWORKS
+
+def _is_gui_app(content: str) -> bool:
+    return any(
+        f"import {lib}" in content or f"from {lib}" in content
+        for lib in _GUI_FRAMEWORKS
+    )
+
+def _is_qt_app(content: str) -> bool:
+    return any(
+        f"import {lib}" in content or f"from {lib}" in content
+        for lib in _QT_FRAMEWORKS
+    )
+
 
 async def recruiter_spawn_node(state: FirmState) -> dict:
     phase = state.get("current_phase", 1)
+
+    # Log dismissal of the previous attempt's team (workers already closed themselves on finish)
+    prev = state.get("phase_worker_results", [])
+    if prev:
+        fired = [r["role_id"] for r in prev]
+        ui.log_event(f"[yellow]Recruiter[/yellow] dismissing prior Phase {phase} team: {', '.join(fired)}")
+
     ui.log_event(f"[bold yellow]Recruiter[/bold yellow] assembling team for Phase {phase}...")
     roles = await recruiter.spawn(
         state["plan"],
         phase=phase,
         allowed_models=state.get("allowed_models"),
     )
+
+    # Guard: model must support tool calling (blocks vision-only models and hallucinated names).
+    # All installed models are now eligible — no pre-selected pool restriction.
+    installed_names = {m["name"] for m in state.get("allowed_models", [])}
+    tool_capable = get_tool_capable()
+    _FALLBACK = get_model("detail_technician")
+    for r in roles:
+        model = r.get("model", "")
+        if model not in tool_capable or model not in installed_names:
+            original = model
+            r["model"] = _FALLBACK
+            ui.log_event(f"[yellow]Recruiter[/yellow] model override: {original} → {_FALLBACK} for {r['role_id']}")
 
     for r in roles:
         ui.add_agent(r)
@@ -180,14 +342,23 @@ async def recruiter_spawn_node(state: FirmState) -> dict:
 
 
 async def secretary_node(state: FirmState) -> dict:
-    """Secretary sharpens role spec wording before workers receive their briefs."""
+    """Secretary sharpens role spec wording before workers receive their briefs.
+    On revision cycles, maps Gate issues directly into the relevant role tasks."""
     roles = state.get("roles", [])
     if not roles:
         return {}
-    ui.log_event(f"[bold yellow]Secretary[/bold yellow] clarifying {len(roles)} role spec(s)...")
-    clarified = await secretary_agent.clarify(roles)
+    gate_feedback = state.get("gate_feedback", "")
+    revision_count = state.get("revision_count", 0)
+    # Only inject gate feedback on revision cycles (not on the initial plan)
+    feedback_to_inject = gate_feedback if revision_count > 0 else ""
+    if feedback_to_inject:
+        ui.log_event(f"[bold yellow]Secretary[/bold yellow] clarifying {len(roles)} role spec(s) + mapping Gate issues...")
+    else:
+        ui.log_event(f"[bold yellow]Secretary[/bold yellow] clarifying {len(roles)} role spec(s)...")
+    clarified = await secretary_agent.clarify(roles, gate_feedback=feedback_to_inject)
     ui.log_event(f"[yellow]Secretary[/yellow] role specs sharpened")
     return {"roles": clarified}
+
 
 
 def _build_levels(roles: list[dict]) -> list[list[dict]]:
@@ -223,13 +394,41 @@ def _build_levels(roles: list[dict]) -> list[list[dict]]:
     return levels
 
 
-async def _run_role(role: dict, completed_results: dict[str, dict], workspace: str) -> dict:
-    """Run one role via the tool-calling agent loop."""
+async def _run_role_safe(role: dict, completed_results: dict[str, dict], workspace: str, extra_prior: dict | None = None) -> dict:
+    """
+    Wrapper around _run_role that catches all exceptions and returns an error
+    result dict instead of propagating. Keeps a single worker failure from
+    killing the whole workers_node.
+    """
+    try:
+        return await _run_role(role, completed_results, workspace, extra_prior=extra_prior)
+    except Exception as exc:
+        error = str(exc)
+        ui.log_event(f"[red]Worker error[/red] {role['role_id']}: {error[:100]}")
+        return {
+            "role_id":    role["role_id"],
+            "title":      role.get("title", role["role_id"]),
+            "model":      role.get("model", ""),
+            "output":     f"[WORKER_ERROR] {error}",
+            "sandbox":    {"ran": False, "exit_code": 1, "stdout": "", "stderr": error, "files_created": []},
+            "_error":     error,
+            "_failed_role": role,
+        }
+
+
+async def _run_role(role: dict, completed_results: dict[str, dict], workspace: str, extra_prior: dict | None = None) -> dict:
+    """Run one role via the tool-calling agent loop.
+
+    extra_prior: optional result dict injected as an additional prior_output,
+    used by the feedback loop to pass checker errors back to the coder.
+    """
     deps = role.get("receives_from") or []
     if isinstance(deps, str):
         deps = [deps]
 
     prior = [completed_results[d] for d in deps if d in completed_results]
+    if extra_prior:
+        prior.append(extra_prior)
 
     if prior:
         dep_names = ", ".join(p["role_id"] for p in prior)
@@ -264,10 +463,145 @@ async def _run_role(role: dict, completed_results: dict[str, dict], workspace: s
         ui.append_agent(role["role_id"], f"files: {', '.join(sb['files_created'])}")
         ui.log_event(f"[green]Worker[/green] {role['role_id']} wrote: {', '.join(sb['files_created'])}")
 
+    # Worker fires itself — panel closes immediately when the task is done
+    ui.close_agent(role["role_id"], role, result.get("output", ""), sb, status="DONE")
+
     return result
 
 
+MAX_WORKER_RETRIES = 3   # per-worker verify-revise cycles before escalating to Manager
+
+
+async def _worker_verify_files(files: list[str], workspace: Path) -> tuple[bool, str]:
+    """
+    Lightweight per-worker verification: syntax check + subprocess import check.
+    Returns (passed, error_message). Only checks .py files; non-py files always pass.
+    GUI apps skip the import check (they timeout by design) and pass on syntax-OK.
+    """
+    _env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(workspace)}
+
+    for rel in files:
+        if not rel.endswith(".py"):
+            continue
+
+        full = workspace / rel
+        if not full.exists():
+            return False, f"File not found on disk: {rel}"
+
+        content = full.read_text(errors="replace")
+
+        # 1. Syntax check — zero cost
+        try:
+            ast.parse(content)
+        except SyntaxError as e:
+            return False, f"SyntaxError in {rel}: {e}"
+
+        # 2. Import check — subprocess, 10s timeout.
+        #    GUI apps block on display; skip import check for them (syntax-OK is enough).
+        if _is_gui_app(content):
+            continue
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, "-c",
+                (
+                    f"import importlib.util; "
+                    f"spec = importlib.util.spec_from_file_location('_m', '{full}'); "
+                    f"m = importlib.util.module_from_spec(spec); "
+                    f"spec.loader.exec_module(m)"
+                ),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=str(workspace),
+                env=_env,
+            )
+            try:
+                _, err_b = await asyncio.wait_for(proc.communicate(), timeout=10)
+                if proc.returncode != 0:
+                    err_txt = err_b.decode(errors="replace").strip()
+                    return False, f"Import error in {rel}: {err_txt[:500]}"
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.communicate()
+                # Timeout on a non-GUI module = blocking module-level code.
+                # Return as failure so the worker can fix it.
+                return False, f"Import timeout in {rel}: module-level code is blocking (10s limit)"
+        except Exception as exc:
+            return False, f"Import check exception for {rel}: {exc}"
+
+    return True, ""
+
+
 COMPRESS_THRESHOLD = 20  # events since last compression before Summarizer fires
+MAX_FEEDBACK_ITERATIONS = 4  # max coder→checker cycles before giving up
+
+_CHECKER_LOOP_INSTRUCTIONS = (
+    "\n\n## Loop Signalling — REQUIRED\n"
+    "After running your checks, you MUST end your response with exactly one of:\n"
+    "- `[LOOP_DONE]` — all checks passed, no further revision needed\n"
+    "- `[LOOP_CONTINUE]` — bugs found; the coder will revise based on your report\n\n"
+    "If you output `[LOOP_CONTINUE]`, include the exact error messages, file names, "
+    "and line numbers so the coder knows precisely what to fix."
+)
+
+
+def _inject_checker_instructions(role: dict) -> dict:
+    """Return a copy of the checker role with loop signalling instructions appended."""
+    return {**role, "task": role["task"] + _CHECKER_LOOP_INSTRUCTIONS}
+
+
+async def _run_feedback_loop(
+    coder: dict,
+    coder_initial_result: dict,
+    checker: dict,
+    completed_results: dict[str, dict],
+    workspace: str,
+) -> tuple[dict, dict]:
+    """
+    Run a coder→checker feedback loop until the checker signals [LOOP_DONE]
+    or MAX_FEEDBACK_ITERATIONS is reached.
+
+    coder_initial_result: the coder's already-completed first-pass result (so we
+    don't run it twice). Subsequent iterations re-run the coder with checker feedback.
+    """
+    checker_with_signal = _inject_checker_instructions(checker)
+    coder_result: dict = coder_initial_result
+    checker_result: dict = {}
+
+    for iteration in range(MAX_FEEDBACK_ITERATIONS):
+        iter_label = f"iteration {iteration + 1}/{MAX_FEEDBACK_ITERATIONS}"
+
+        if iteration > 0:
+            # Feed the checker's error report back to the coder for revision
+            feedback_summary = {
+                "role_id": checker["role_id"],
+                "title": f"Checker feedback (iteration {iteration})",
+                "output": checker_result.get("output", ""),
+            }
+            ui.log_event(f"[yellow]FeedbackLoop[/yellow] {coder['role_id']} revising ({iter_label})")
+            coder_result = await _run_role_safe(coder, completed_results, workspace, extra_prior=feedback_summary)
+            completed_results[coder["role_id"]] = coder_result
+
+        # ── Run checker ──────────────────────────────────────────────────────
+        ui.log_event(f"[yellow]FeedbackLoop[/yellow] {checker['role_id']} checking ({iter_label})")
+        checker_result = await _run_role_safe(checker_with_signal, completed_results, workspace)
+        completed_results[checker["role_id"]] = checker_result
+
+        checker_output = checker_result.get("output", "")
+        if "[LOOP_DONE]" in checker_output:
+            ui.log_event(f"[green]FeedbackLoop[/green] {checker['role_id']} passed — loop complete")
+            break
+        if "[LOOP_CONTINUE]" in checker_output:
+            if iteration < MAX_FEEDBACK_ITERATIONS - 1:
+                ui.log_event(f"[yellow]FeedbackLoop[/yellow] checker found issues — feeding back to coder")
+            else:
+                ui.log_event(f"[red]FeedbackLoop[/red] max iterations reached — proceeding with last state")
+        else:
+            # No explicit signal: treat as done (checker didn't request another pass)
+            ui.log_event(f"[green]FeedbackLoop[/green] no loop signal from checker — treating as done")
+            break
+
+    return coder_result, checker_result
 
 
 async def workers_node(state: FirmState) -> dict:
@@ -276,9 +610,39 @@ async def workers_node(state: FirmState) -> dict:
     Within each level, roles on different models run in parallel;
     same-model roles serialize naturally through Ollama's queue.
     Summarizer fires only when accumulated events exceed COMPRESS_THRESHOLD.
+
+    Feedback loops: if a checker role has `checker_for` pointing to a coder role,
+    those two roles are run as a coder→checker→coder micro-loop instead of the
+    normal one-shot execution. The checker is removed from its normal DAG level
+    and the loop fires immediately after the coder completes.
     """
     roles = state["roles"]
-    levels = _build_levels(roles)
+    # Attach gate feedback directly to each role so workers receive it in their
+    # system prompt, bypassing any summarization that might strip specifics.
+    gate_feedback = state.get("gate_feedback", "")
+    revision_count = state.get("revision_count", 0)
+    if gate_feedback and revision_count > 0:
+        for role in roles:
+            role["_gate_feedback"] = gate_feedback
+
+    # ── Identify feedback loop pairs ─────────────────────────────────────────
+    # checker_for_map: coder_role_id → checker role dict
+    role_map: dict[str, dict] = {r["role_id"]: r for r in roles}
+    checker_for_map: dict[str, dict] = {}
+    checker_ids: set[str] = set()
+    for r in roles:
+        target = r.get("checker_for")
+        if target and target in role_map:
+            checker_for_map[target] = r
+            checker_ids.add(r["role_id"])
+
+    if checker_for_map:
+        pairs = ", ".join(f"{c}→{ch['role_id']}" for c, ch in checker_for_map.items())
+        ui.log_event(f"[yellow]FeedbackLoop[/yellow] detected pair(s): {pairs}")
+
+    # Remove checker roles from the DAG — they run via feedback loop, not normally
+    dag_roles = [r for r in roles if r["role_id"] not in checker_ids]
+    levels = _build_levels(dag_roles)
     completed_results: dict[str, dict] = {}  # role_id → result
     all_results: list[dict] = []
     pending_events: list[str] = []  # events since last compression
@@ -295,7 +659,7 @@ async def workers_node(state: FirmState) -> dict:
         async def run_model_group(group: list[dict]) -> list[dict]:
             results = []
             for role in group:
-                result = await _run_role(role, completed_results, state["workspace"])
+                result = await _run_role_safe(role, completed_results, state["workspace"])
                 results.append(result)
             return results
 
@@ -304,7 +668,28 @@ async def workers_node(state: FirmState) -> dict:
 
         for r in level_results:
             completed_results[r["role_id"]] = r
+
+        # ── After each level, trigger feedback loops for completed coders ────
+        loop_results: list[dict] = []
+        for r in level_results:
+            checker = checker_for_map.get(r["role_id"])
+            if checker:
+                # Replace the one-shot coder result with the loop's final coder result
+                coder_final, checker_final = await _run_feedback_loop(
+                    r, r, checker, completed_results, state["workspace"]
+                )
+                # Update completed_results with final states
+                completed_results[r["role_id"]] = coder_final
+                completed_results[checker["role_id"]] = checker_final
+                # Swap coder result in level_results and add checker
+                for i, lr in enumerate(level_results):
+                    if lr["role_id"] == r["role_id"]:
+                        level_results[i] = coder_final
+                        break
+                loop_results.append(checker_final)
+
         all_results.extend(level_results)
+        all_results.extend(loop_results)
 
         level_events = [f"Worker {r['role_id']} completed" for r in level_results]
         pending_events.extend(level_events)
@@ -326,10 +711,66 @@ async def workers_node(state: FirmState) -> dict:
             ui.set_summarizer("")
             ui.log_event("[blue]Summarizer[/blue] context compressed")
 
+    # ── Recovery pass ────────────────────────────────────────────────────────
+    # For every worker that raised an exception, ask the Recruiter to produce a
+    # corrected role spec and retry once. If the retry also fails, the error
+    # result stays in all_results so the gate/Manager can see it and replan.
+    failed = [r for r in all_results if r.get("_error")]
+    if failed:
+        ui.log_event(f"[bold yellow]Recruiter[/bold yellow] recovering {len(failed)} failed worker(s)...")
+        allowed_names = {m["name"] for m in state.get("allowed_models", [])}
+
+        for bad in failed:
+            error        = bad["_error"]
+            original     = bad["_failed_role"]
+            role_id      = original["role_id"]
+
+            replacement = await recruiter.respawn_failed(
+                original, error, state["plan"], state.get("allowed_models")
+            )
+
+            if replacement is None:
+                ui.log_event(
+                    f"[red]Escalate[/red] {role_id}: Recruiter could not fix — "
+                    "Manager will replan after gate review"
+                )
+                continue
+
+            # Apply model guard to replacement
+            if replacement.get("model") not in allowed_names:
+                replacement["model"] = "qwen2.5-coder:32b"
+
+            ui.log_event(
+                f"[yellow]Recovery[/yellow] retrying {role_id} → "
+                f"{replacement['role_id']} ({replacement['model']})"
+            )
+            ui.add_agent(replacement)
+
+            retry = await _run_role_safe(replacement, completed_results, state["workspace"])
+
+            if retry.get("_error"):
+                ui.log_event(
+                    f"[red]Escalate[/red] {role_id}: still failing after recovery — "
+                    "Manager will replan after gate review"
+                )
+                # Leave the original bad result in all_results (gate will see it)
+            else:
+                # Swap bad result for the successful recovery result
+                all_results = [retry if r is bad else r for r in all_results]
+                completed_results[retry["role_id"]] = retry
+                ui.log_event(f"[green]Recovery[/green] {role_id} recovered successfully")
+
+    # Strip internal recovery keys before returning to keep state clean
+    for r in all_results:
+        r.pop("_error", None)
+        r.pop("_failed_role", None)
+
     events = [f"Worker {r['role_id']} completed" for r in all_results]
     return {
         "worker_results": all_results,
         "phase_worker_results": all_results,   # replace with this phase's results
+        "per_worker_verify": {},               # reset for this phase's verify loop
+        "worker_revision_counts": {},          # reset per-worker revision counters
         "events": events,
     }
 
@@ -393,10 +834,74 @@ async def verify_node(state: FirmState) -> dict:
             except SyntaxError as e:
                 entry["checks"].append(f"syntax ERROR: {e}")
 
+            # GUI apps: import check + Qt offscreen run (instead of direct execution)
+            if _is_gui_app(content):
+                # 1. Import check — verifies all deps resolve and module-level code runs cleanly.
+                #    Does NOT execute __main__, so no display is required.
+                module_stem = Path(rel).stem
+                _env_base = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        sys.executable, "-c",
+                        f"import sys; sys.path.insert(0, '.'); import {module_stem}",
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        cwd=str(ws),
+                        env=_env_base,
+                    )
+                    try:
+                        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=10)
+                        err_txt = err_b.decode(errors="replace").strip()
+                        if proc.returncode == 0:
+                            entry["checks"].append("import: OK")
+                        else:
+                            entry["checks"].append(f"import: FAILED (exit {proc.returncode})")
+                            if err_txt:
+                                entry["checks"].append(f"import stderr: {err_txt[:200]}")
+                    except asyncio.TimeoutError:
+                        proc.kill()
+                        await proc.communicate()
+                        entry["checks"].append("import: timeout (module-level code blocking)")
+                except Exception as exc:
+                    entry["checks"].append(f"import ERROR: {exc}")
+
+                # 2. Qt apps: run with offscreen platform — exercises widget init + layout
+                #    without needing a real display. Timeout is expected (blocks on app.exec()).
+                if _is_qt_app(content):
+                    try:
+                        proc = await asyncio.create_subprocess_exec(
+                            sys.executable, str(full),
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE,
+                            cwd=str(ws),
+                            env={**_env_base, "QT_QPA_PLATFORM": "offscreen"},
+                        )
+                        try:
+                            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=5)
+                            out_txt = out_b.decode(errors="replace").strip()
+                            err_txt = err_b.decode(errors="replace").strip()
+                            entry["checks"].append(f"run (offscreen): exit {proc.returncode}")
+                            if out_txt:
+                                entry["checks"].append(f"stdout: {out_txt[:300]}")
+                            if err_txt:
+                                entry["checks"].append(f"stderr: {err_txt[:300]}")
+                        except asyncio.TimeoutError:
+                            proc.kill()
+                            await proc.communicate()
+                            entry["checks"].append(
+                                "run (offscreen): timeout after 5s (app running, blocking on event loop — expected)"
+                            )
+                    except Exception as exc:
+                        entry["checks"].append(f"run (offscreen) ERROR: {exc}")
+
+                report.append(entry)
+                ui.log_event(f"[magenta]Verify[/magenta] {rel}: {' | '.join(entry['checks'])}")
+                continue
+
             # Quick execution check — 5s timeout, interactive apps will timeout (that's fine)
             try:
                 proc = await asyncio.create_subprocess_exec(
-                    "python3", str(full),
+                    sys.executable, str(full),
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     cwd=str(ws),
@@ -426,7 +931,223 @@ async def verify_node(state: FirmState) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# Per-worker verify-revise loop (runs before the phase-level verify_node)
+# ---------------------------------------------------------------------------
+
+async def worker_verify_node(state: FirmState) -> dict:
+    """
+    Lightweight per-worker verification loop node.
+    Runs syntax + import checks on each worker's output files.
+    Only re-checks workers whose previous verify result was cleared (i.e. just revised).
+    Workers that already passed are skipped.
+    """
+    ws = Path(state["workspace"])
+    per_verify: dict = dict(state.get("per_worker_verify", {}))
+    revision_counts: dict = dict(state.get("worker_revision_counts", {}))
+
+    for result in state.get("phase_worker_results", []):
+        role_id = result["role_id"]
+
+        # Already passed — nothing to do
+        if per_verify.get(role_id, {}).get("passed"):
+            continue
+
+        # Exhausted retries — let manager_targeted_assist handle it, don't re-check here
+        if revision_counts.get(role_id, 0) >= MAX_WORKER_RETRIES:
+            continue
+
+        files = result.get("sandbox", {}).get("files_created", [])
+        py_files = [f for f in files if f.endswith(".py")]
+        if not py_files:
+            # No Python files to verify — treat as pass
+            per_verify[role_id] = {"passed": True, "error": ""}
+            continue
+
+        ui.log_event(f"[bold yellow]WorkerVerify[/bold yellow] {role_id} — checking {len(py_files)} file(s)...")
+        passed, error = await _worker_verify_files(files, ws)
+        per_verify[role_id] = {"passed": passed, "error": error}
+
+        if passed:
+            ui.log_event(f"[green]WorkerVerify[/green] {role_id}: PASS")
+        else:
+            attempt = revision_counts.get(role_id, 0)
+            ui.log_event(
+                f"[yellow]WorkerVerify[/yellow] {role_id}: FAIL "
+                f"(attempt {attempt}/{MAX_WORKER_RETRIES}) — {error[:100]}"
+            )
+
+    n_pass = sum(1 for v in per_verify.values() if v.get("passed"))
+    n_total = len(per_verify)
+    return {
+        "per_worker_verify": per_verify,
+        "events": [f"WorkerVerify: {n_pass}/{n_total} passed"],
+    }
+
+
+def route_worker_verify(state: FirmState) -> str:
+    """
+    After worker_verify_node:
+    - All pass → "verify" (phase-level final check)
+    - Some fail, retries remain → "worker_revise"
+    - All failed and all exhausted → "worker_targeted_assist"
+    """
+    per_verify = state.get("per_worker_verify", {})
+    revision_counts = state.get("worker_revision_counts", {})
+
+    failed = [rid for rid, v in per_verify.items() if not v.get("passed")]
+    if not failed:
+        return "verify"
+
+    any_retries_left = any(revision_counts.get(rid, 0) < MAX_WORKER_RETRIES for rid in failed)
+    if any_retries_left:
+        return "worker_revise"
+
+    return "worker_targeted_assist"
+
+
+async def worker_revise_node(state: FirmState) -> dict:
+    """
+    Re-runs workers that failed verification, injecting the exact error trace.
+    Only processes workers that still have retries remaining.
+    Clears their per_worker_verify entry so worker_verify_node re-checks them.
+    """
+    per_verify: dict = dict(state.get("per_worker_verify", {}))
+    revision_counts: dict = dict(state.get("worker_revision_counts", {}))
+    phase_results: list[dict] = list(state.get("phase_worker_results", []))
+    completed_results = {r["role_id"]: r for r in phase_results}
+
+    to_revise = [
+        rid for rid, v in per_verify.items()
+        if not v.get("passed") and revision_counts.get(rid, 0) < MAX_WORKER_RETRIES
+    ]
+
+    for role_id in to_revise:
+        error = per_verify[role_id]["error"]
+        orig = next((r for r in phase_results if r["role_id"] == role_id), None)
+        if orig is None:
+            continue
+
+        attempt = revision_counts.get(role_id, 0) + 1
+        ui.log_event(
+            f"[bold yellow]WorkerRevise[/bold yellow] {role_id} "
+            f"— attempt {attempt}/{MAX_WORKER_RETRIES}"
+        )
+        ui.add_agent(orig)
+
+        # Inject exact error trace; worker.execute reads _verify_error and adds it to system prompt
+        revised_role = {**orig, "_verify_error": error}
+        revised = await _run_role_safe(revised_role, completed_results, state["workspace"])
+
+        if not revised.get("_error"):
+            phase_results = [revised if r["role_id"] == role_id else r for r in phase_results]
+            completed_results[role_id] = revised
+            ui.log_event(f"[green]WorkerRevise[/green] {role_id} revised successfully")
+        else:
+            ui.log_event(f"[red]WorkerRevise[/red] {role_id} still failing after revision")
+
+        revision_counts[role_id] = attempt
+        per_verify.pop(role_id, None)  # clear so worker_verify_node re-checks
+
+    # Strip internal keys before storing
+    for r in phase_results:
+        r.pop("_error", None)
+        r.pop("_failed_role", None)
+
+    return {
+        "phase_worker_results": phase_results,
+        "per_worker_verify": per_verify,
+        "worker_revision_counts": revision_counts,
+        "events": [f"WorkerRevise: revised {len(to_revise)} worker(s)"],
+    }
+
+
+async def worker_targeted_assist_node(state: FirmState) -> dict:
+    """
+    Escalation node: called when a worker exhausts MAX_WORKER_RETRIES.
+    Asks Manager for a single concrete implementation hint, then retries once more.
+    After this node, routing always proceeds to verify (the phase-level check).
+    """
+    per_verify: dict = dict(state.get("per_worker_verify", {}))
+    revision_counts: dict = dict(state.get("worker_revision_counts", {}))
+    phase_results: list[dict] = list(state.get("phase_worker_results", []))
+    completed_results = {r["role_id"]: r for r in phase_results}
+
+    exhausted = [
+        rid for rid, v in per_verify.items()
+        if not v.get("passed") and revision_counts.get(rid, 0) >= MAX_WORKER_RETRIES
+    ]
+
+    for role_id in exhausted:
+        error = per_verify[role_id]["error"]
+        orig = next((r for r in phase_results if r["role_id"] == role_id), None)
+        if orig is None:
+            continue
+
+        ui.log_event(
+            f"[bold red]WorkerEscalate[/bold red] {role_id} — "
+            f"exhausted {MAX_WORKER_RETRIES} retries, requesting Manager hint..."
+        )
+
+        hint = await manager.targeted_assist(
+            role_title=orig.get("title", role_id),
+            error=error,
+            code_summary=orig.get("output", "")[:500],
+        )
+        ui.log_event(f"[cyan]ManagerAssist[/cyan] {role_id}: hint received")
+
+        # One final attempt with the Manager's hint appended to the error context
+        combined_error = f"{error}\n\n## Manager Implementation Hint\n{hint}"
+        ui.add_agent(orig)
+        revised_role = {**orig, "_verify_error": combined_error}
+        revised = await _run_role_safe(revised_role, completed_results, state["workspace"])
+
+        if not revised.get("_error"):
+            phase_results = [revised if r["role_id"] == role_id else r for r in phase_results]
+            completed_results[role_id] = revised
+            ui.log_event(f"[green]WorkerEscalate[/green] {role_id} recovered with Manager hint")
+        else:
+            ui.log_event(
+                f"[red]WorkerEscalate[/red] {role_id} still failing — "
+                "passing to Gate for phase-level review"
+            )
+
+    # Strip internal keys
+    for r in phase_results:
+        r.pop("_error", None)
+        r.pop("_failed_role", None)
+
+    return {
+        "phase_worker_results": phase_results,
+        "per_worker_verify": {},  # clear so verify_node does a fresh full scan
+        "events": [f"WorkerEscalate: handled {len(exhausted)} exhausted worker(s)"],
+    }
+
+
+_ENV_ERROR_SIGNALS = (
+    "importerror", "modulenotfounderror", "no module named", "cannot import",
+    "import error", "missing module", "pip install", "not installed",
+    "command not found", "no such file or directory",
+)
+
+_SCOPE_SIGNALS = (
+    "wrong output", "wrong type", "wrong format", "unexpected output",
+    "shape mismatch", "different structure", "not what was requested",
+)
+
+
+def _classify_failure(feedback: str) -> str:
+    """Classify a gate failure into ENVIRONMENT, SCOPE, or LOGIC."""
+    lower = feedback.lower()
+    if any(sig in lower for sig in _ENV_ERROR_SIGNALS):
+        return "ENVIRONMENT"
+    if any(sig in lower for sig in _SCOPE_SIGNALS):
+        return "SCOPE"
+    return "LOGIC"
+
+
 async def gate_node(state: FirmState) -> dict:
+    import json as _json
     phase = state.get("current_phase", 1)
     ui.log_event(f"[bold magenta]Gate[/bold magenta] — reviewing Phase {phase} milestone...")
     raw = await manager.review(
@@ -448,12 +1169,82 @@ async def gate_node(state: FirmState) -> dict:
     clean = raw.replace("[APPROVED]", "").replace("[PHASE_COMPLETE]", "").replace("[NEEDS_REVISION]", "").replace("[FAILED]", "").strip()
     ui.set_gate(decision, clean[:100])
 
-    return {
+    updates: dict = {
         "gate_raw": raw,
         "gate_decision": decision,
         "gate_feedback": raw,
         "events": [f"Gate phase {phase}: {decision}"],
     }
+
+    gate_fb_path = Path(state["workspace"]) / ".aifirm" / "gate_feedback.json"
+
+    # Track obstacle on failure
+    if decision in ("NEEDS_REVISION", "FAILED"):
+        obstacle_type = _classify_failure(raw)
+        retry_count = state.get("obstacle_retry_count", 0) + 1
+        ui.log_event(f"[magenta]Gate[/magenta] obstacle #{retry_count}: {obstacle_type}")
+        updates["obstacle_retry_count"] = retry_count
+        updates["last_obstacle_type"] = obstacle_type
+
+        # Write structured gate_feedback.json — workers receive this as a first-class artifact,
+        # bypassing any summarization that might strip the specific complaints.
+        try:
+            gate_fb_path.parent.mkdir(parents=True, exist_ok=True)
+            prior_obstacles = []
+            if gate_fb_path.exists():
+                try:
+                    existing = _json.loads(gate_fb_path.read_text())
+                    prior_obstacles = existing.get("prior_obstacles", [])
+                    # Track whether prior issues were resolved
+                    last_category = existing.get("category", "")
+                    if last_category:
+                        prior_obstacles.append({
+                            "obstacle_number": existing.get("obstacle_number", retry_count - 1),
+                            "category": last_category,
+                            "still_present": True,  # Gate re-raised an issue → likely unresolved
+                        })
+                except Exception:
+                    pass
+            gate_fb_path.write_text(_json.dumps({
+                "phase": phase,
+                "obstacle_number": retry_count,
+                "category": obstacle_type,
+                "raw_feedback": clean,
+                "must_fix_before_proceeding": True,
+                "prior_obstacles": prior_obstacles,
+            }, indent=2))
+        except Exception as exc:
+            ui.log_event(f"[dim]Gate[/dim] could not write gate_feedback.json: {exc}")
+
+        # For escalations (retry_count >= 3), inject a drift correction into feedback
+        if retry_count >= 3:
+            constitution = state.get("constitution", firm_memory.get_constitution())
+            if constitution:
+                obj_line = ""
+                for line in constitution.splitlines():
+                    if line.startswith("## Primary Objective"):
+                        continue
+                    if obj_line == "" and line.strip() and not line.startswith("#"):
+                        obj_line = line.strip()
+                        break
+                if obj_line:
+                    correction = (
+                        f"\n\n[DRIFT CORRECTION] Primary objective is still: \"{obj_line}\". "
+                        f"The current obstacle ({obstacle_type}) is an implementation problem. "
+                        "Resolve it within the current phase. Do not create a new phase."
+                    )
+                    updates["gate_feedback"] = raw + correction
+
+    else:
+        # Phase complete or approved — clear the gate_feedback artifact so next
+        # phase workers don't inherit stale revision requirements.
+        try:
+            if gate_fb_path.exists():
+                gate_fb_path.unlink()
+        except Exception:
+            pass
+
+    return updates
 
 
 async def phase_review_node(state: FirmState) -> dict:
@@ -467,8 +1258,10 @@ async def phase_review_node(state: FirmState) -> dict:
     ui.log_event(f"[bold blue]Chamber review[/bold blue] — checking {label} artifacts...")
 
     async def on_review(speaker: str, text: str) -> None:
-        first = text.strip().splitlines()[0][:80] if text.strip() else ""
-        ui.log_event(f"[blue]Review[/blue] [{speaker[:12]}] {first}")
+        lines = [l for l in text.strip().splitlines() if l.strip()]
+        headings = [l for l in lines if l.startswith("#")]
+        summary = headings[0].lstrip("# ") if headings else f"{len(lines)} lines"
+        ui.log_event(f"[blue]Review[/blue] [{speaker[:12]}] {summary}")
 
     product_v, tech_v = await assistant_managers.review_phase(
         state["task"],
@@ -601,14 +1394,87 @@ async def readme_node(state: FirmState) -> dict:
 
 
 async def summarize_node(state: FirmState) -> dict:
-    # Only close agents still open (current phase); prior phase agents were closed in advance_phase
-    for r in state.get("phase_worker_results", []):
-        sb = r.get("sandbox")
-        status = "DONE" if state.get("gate_decision") in ("APPROVED", "PHASE_COMPLETE") else "REVISION"
-        ui.close_agent(r["role_id"], r, r["output"], sb, status=status)
-
+    # Workers close themselves on finish; nothing to close here
     ui.log_event(f"[bold blue]Summarizer[/bold blue] archiving — run complete")
     ui.set_summarizer("")
+
+    # ── Harvest to firm memory ────────────────────────────────────────────────
+    try:
+        gate = state.get("gate_decision", "")
+        if gate == "APPROVED":
+            outcome = "SUCCESS"
+        elif gate == "PHASE_COMPLETE":
+            outcome = "PARTIAL"
+        else:
+            outcome = "FAILURE"
+
+        phase_count = state.get("current_phase", 1)
+        rejector_loops = state.get("rejector_plan_count", 0)
+        task = state.get("task", "unknown")
+        tags = firm_memory._extract_tags(task)
+
+        # Extract learnings from task_memory key decisions section
+        task_mem = firm_memory.read_task_memory()
+        learnings: list[str] = []
+        in_decisions = False
+        for line in task_mem.splitlines():
+            if "## Key Decisions Made" in line:
+                in_decisions = True
+                continue
+            if in_decisions:
+                if line.startswith("##"):
+                    break
+                if line.strip() and not line.strip().startswith("("):
+                    learnings.append(line.strip().lstrip("- "))
+
+        # Include gate feedback as a learning if non-trivial
+        feedback = state.get("gate_feedback", "")
+        if feedback and len(feedback) > 20 and outcome != "SUCCESS":
+            learnings.append(f"Gate feedback: {feedback[:120]}")
+
+        firm_memory.append_firm_memory(
+            task_title=task[:60],
+            outcome=outcome,
+            phase_count=phase_count,
+            rejector_loop_count=rejector_loops,
+            learnings=learnings,
+            tags=tags,
+        )
+
+        # Write to pattern library only if a rejection or gate failure occurred
+        if rejector_loops > 0 or outcome == "FAILURE":
+            if rejector_loops > 0:
+                firm_memory.append_pattern(
+                    "Planning",
+                    f"Rejector challenged plan {rejector_loops} time(s) on task: {task[:60]}",
+                )
+            if outcome == "FAILURE":
+                obstacle = state.get("last_obstacle_type", "LOGIC")
+                firm_memory.append_pattern(
+                    "Code Safety",
+                    f"Task failed ({obstacle} obstacle): {task[:60]}",
+                )
+
+        # Append to outcome board
+        phase_str = str(phase_count)
+        what = learnings[0] if learnings else outcome
+        if outcome == "SUCCESS":
+            firm_memory.append_board_row(
+                "success", task, phase_str, what, "", " ".join(f"#{t}" for t in tags)
+            )
+        else:
+            recovery = state.get("gate_feedback", "")[:40]
+            firm_memory.append_board_row(
+                "failure", task, phase_str, what, recovery, " ".join(f"#{t}" for t in tags)
+            )
+
+        # Archive task_memory
+        firm_memory.archive_task_memory(task)
+        ui.log_event("[blue]Memory[/blue] firm memory updated and task_memory archived")
+
+    except Exception as exc:
+        ui.log_event(f"[dim]Memory harvest error (non-fatal):[/dim] {exc}")
+
     return {"events": ["Run complete"]}
 
 
@@ -617,19 +1483,130 @@ async def summarize_node(state: FirmState) -> dict:
 # ---------------------------------------------------------------------------
 
 async def advance_phase_node(state: FirmState) -> dict:
-    """Close current phase workers and move to the next phase."""
+    """Move to the next phase (workers already closed themselves on finish)."""
+    import json as _json
     phase = state.get("current_phase", 1)
-    # Close this phase's panels as DONE before next phase starts
-    for r in state.get("phase_worker_results", []):
-        sb = r.get("sandbox")
-        ui.close_agent(r["role_id"], r, r["output"], sb, status="DONE")
     next_phase = phase + 1
     ui.log_event(f"[bold magenta]Phase {phase} complete[/bold magenta] → starting Phase {next_phase}")
+    # Clear gate_feedback.json — new phase workers must not inherit prior-phase revision requirements.
+    try:
+        gate_fb_path = Path(state["workspace"]) / ".aifirm" / "gate_feedback.json"
+        if gate_fb_path.exists():
+            gate_fb_path.unlink()
+    except Exception:
+        pass
     return {
         "current_phase": next_phase,
+        "roles": [],                   # fire all workers from the completed phase
         "revision_count": 0,          # reset revision budget for new phase
+        "obstacle_retry_count": 0,    # reset obstacle budget for new phase
+        "last_obstacle_type": "",
         "verification_report": [],
         "events": [f"Phase {phase} complete, advancing to phase {next_phase}"],
+    }
+
+
+_DRIFT_SYSTEM = (
+    "You are a goal alignment checker. Your only job is to determine whether a proposed "
+    "next step directly advances a task's primary objective. "
+    "Respond with exactly one of:\n"
+    "  ON_TRACK\n"
+    "  DRIFTING: <one sentence describing what the step should be instead>\n"
+    "No other output."
+)
+
+
+async def drift_detector_node(state: FirmState) -> dict:
+    """
+    Checks the proposed next phase/action against the task constitution.
+    Inserted between advance_phase and phase_pivot.
+    """
+    constitution = state.get("constitution", firm_memory.get_constitution())
+    if not constitution:
+        # No constitution yet — pass through
+        return {"events": ["Drift detector: no constitution, passing through"]}
+
+    # Extract primary objective
+    obj = ""
+    lines = constitution.splitlines()
+    in_obj = False
+    for line in lines:
+        if line.strip() == "## Primary Objective":
+            in_obj = True
+            continue
+        if in_obj:
+            if line.startswith("##"):
+                break
+            if line.strip():
+                obj = line.strip()
+                break
+
+    if not obj:
+        return {"events": ["Drift detector: could not parse objective, passing through"]}
+
+    # Proposed next step: plan excerpt for the current upcoming phase
+    phase = state.get("current_phase", 1)
+    plan_excerpt = state.get("gate_feedback") or state.get("plan", "")[:300]
+    proposed = f"Advance to Phase {phase} of the plan. Current plan context: {plan_excerpt[:250]}"
+
+    ui.log_event(f"[bold blue]Drift detector[/bold blue] checking Phase {phase} alignment...")
+
+    raw = await chat(
+        "llama3.1:8b",
+        _DRIFT_SYSTEM,
+        [
+            {
+                "role": "user",
+                "content": (
+                    f"Constitution primary objective: {obj}\n"
+                    f"Proposed next step: {proposed}\n\n"
+                    "Does the proposed step directly advance the primary objective?\n"
+                    "Answer only: ON_TRACK or DRIFTING\n"
+                    "If DRIFTING, one sentence: what should the step be instead?"
+                ),
+            }
+        ],
+    )
+
+    raw = raw.strip()
+    if raw.startswith("ON_TRACK"):
+        ui.log_event("[blue]Drift detector[/blue] → ON_TRACK")
+        return {"events": ["Drift detector: ON_TRACK"]}
+
+    # DRIFTING
+    correction_detail = raw.replace("DRIFTING:", "").strip()
+    correction = (
+        f"[DRIFT CORRECTION] Primary objective is still: \"{obj}\". "
+        f"The current obstacle is an implementation problem. Resolve it within the current phase. "
+        f"Do not create a new phase. Suggested correction: {correction_detail}"
+    )
+    ui.log_event(f"[blue]Drift detector[/blue] → DRIFTING — {correction_detail[:120]}")
+    return {
+        "gate_feedback": correction,
+        "events": [f"Drift detector: DRIFTING — {correction_detail[:60]}"],
+    }
+
+
+def route_drift_detector(state: FirmState) -> str:
+    last = (state.get("events") or [""])[-1]
+    if "DRIFTING" in last:
+        return "manager_refocus"
+    return "phase_pivot"
+
+
+async def manager_refocus_node(state: FirmState) -> dict:
+    """
+    Single lightweight Manager pass to correct drift before resuming execution.
+    Not a full replanning cycle — injects the drift correction and produces
+    a targeted patch to the current phase plan.
+    """
+    ui.log_event("[bold cyan]Manager refocus[/bold cyan] — correcting drift...")
+    plan = await manager.replan(state["task"], state.get("gate_feedback", ""))
+    ui.set_manager(plan, mode="REFOCUS")
+    ui.log_event("[cyan]Manager refocus[/cyan] plan corrected")
+    return {
+        "plan": plan,
+        "events": ["Manager refocus: drift correction applied"],
     }
 
 
@@ -687,6 +1664,152 @@ def route_phase_pivot(state: FirmState) -> str:
 
 REVISION_CAP = 15   # high cap — should converge naturally well before this
 
+# How many consecutive NEEDS_REVISION cycles before a reactive summon is triggered
+_SUMMON_TRIGGER_DEPTH = 4
+
+
+async def tripwire_check_node(state: FirmState) -> dict:
+    """
+    After workers complete, check whether any tripwire from the Briefing Package
+    has been hit. If so, flag a proactive summon trigger.
+    """
+    briefing = state.get("briefing_package", {})
+    tripwires = briefing.get("tripwires", [])
+    if not tripwires:
+        return {"events": ["Tripwire check: no tripwires defined"]}
+
+    # Collect evidence from worker outputs + verification
+    evidence_parts = []
+    for r in state.get("phase_worker_results", []):
+        evidence_parts.append(r.get("output", "")[:300])
+    for v in state.get("verification_report", []):
+        evidence_parts.append(" | ".join(v.get("checks", [])))
+    evidence = "\n".join(evidence_parts)[:1000]
+
+    # Ask the execution model to check tripwires — fast classification
+    _TRIPWIRE_SYSTEM = (
+        "You are checking whether any tripwire condition from a planning document has been triggered. "
+        "Output ONLY one of:\n"
+        "  CLEAR — no tripwire hit\n"
+        "  TRIPWIRE: <exact text of the triggered tripwire>\n"
+        "No other output."
+    )
+    tripwire_list = "\n".join(f"- {t}" for t in tripwires)
+    raw = await chat(
+        get_model("manager_execution"),
+        _TRIPWIRE_SYSTEM,
+        [{"role": "user", "content": (
+            f"## Tripwires\n{tripwire_list}\n\n"
+            f"## Current Evidence\n{evidence}\n\n"
+            "Has any tripwire been triggered?"
+        )}],
+    )
+
+    raw = raw.strip()
+    if raw.startswith("TRIPWIRE"):
+        triggered = raw.replace("TRIPWIRE:", "").strip()
+        ui.log_event(f"[bold red]Tripwire[/bold red] hit: {triggered[:120]}")
+        return {
+            "gate_feedback": state.get("gate_feedback", "") + f"\n\n[TRIPWIRE HIT] {triggered}",
+            "events": [f"Tripwire: {triggered[:80]}"],
+        }
+
+    ui.log_event("[green]Tripwire check[/green] — CLEAR")
+    return {"events": ["Tripwire check: CLEAR"]}
+
+
+def route_tripwire(state: FirmState) -> str:
+    last = (state.get("events") or [""])[-1]
+    if "Tripwire:" in last:
+        # Proactive summon if budget allows
+        if state.get("summon_budget", 0) > 0:
+            return "summon"
+    return "verify"
+
+
+async def summon_node(state: FirmState) -> dict:
+    """
+    Reactive or proactive summon: invoke the strong model to resolve a deadlock
+    or tripwire hit. Budget is decremented on each call.
+
+    Flow:
+    1. Execution manager produces an Escalation Packet.
+    2. Rejector validates that manager_hypothesis is non-trivial.
+    3. If approved, strong model produces a Resolution Artifact.
+    4. Resolution artifact is injected into gate_feedback for the next cycle.
+    """
+    budget = state.get("summon_budget", 0)
+    used = state.get("summons_used", 0)
+
+    # Budget guard — should be checked before entering but defensive here too
+    if budget <= 0:
+        ui.log_event("[red]Summon[/red] budget exhausted — skipping summon")
+        return {"events": ["Summon: budget exhausted"]}
+
+    ui.log_event(
+        f"[bold cyan]Summon[/bold cyan] invoking strong model "
+        f"(budget remaining: {budget}, used: {used})..."
+    )
+
+    # Step 1: Execution manager produces Escalation Packet
+    packet = await manager.produce_escalation_packet(
+        task=state["task"],
+        plan=state["plan"],
+        gate_feedback=state.get("gate_feedback", ""),
+        worker_results=state.get("phase_worker_results", []),
+        revision_count=state.get("revision_count", 0),
+    )
+    ui.log_event(f"[cyan]Summon[/cyan] escalation packet: {packet.get('manager_hypothesis', '')[:100]}")
+
+    # Step 2: Rejector validates the packet
+    rj_decision, rj_reason = await rejector.validate_escalation_packet(packet)
+    ui.log_rejector("summon", rj_decision, rj_reason)
+
+    if rj_decision != "APPROVED":
+        ui.log_event(f"[yellow]Summon[/yellow] Rejector blocked escalation: {rj_reason[:80]}")
+        return {
+            "gate_feedback": (
+                state.get("gate_feedback", "") +
+                f"\n\n[SUMMON BLOCKED] Rejector: {rj_reason}. Manager must resolve independently."
+            ),
+            "events": [f"Summon blocked by Rejector: {rj_reason[:60]}"],
+        }
+
+    # Step 3: Strong model resolves the escalation
+    ui.log_event("[cyan]Summon[/cyan] Rejector approved — invoking strong model...")
+    resolution = await manager.resolve_escalation(
+        task=state["task"],
+        plan=state["plan"],
+        briefing_package=state.get("briefing_package", {}),
+        escalation_packet=packet,
+    )
+    handback = resolution.get("handback", "")
+    decision_text = resolution.get("decision", "")
+    updated_tripwires = resolution.get("updated_tripwires", [])
+
+    ui.log_event(f"[cyan]Summon[/cyan] resolution: {decision_text[:120]}")
+
+    # Update briefing package with any new tripwires
+    updated_briefing = dict(state.get("briefing_package", {}))
+    if updated_tripwires:
+        existing = updated_briefing.get("tripwires", [])
+        updated_briefing["tripwires"] = existing + updated_tripwires
+
+    new_feedback = (
+        state.get("gate_feedback", "") +
+        f"\n\n## Summon Resolution\n{decision_text}\n\n"
+        f"## Handback Instruction\n{handback}"
+    )
+
+    return {
+        "gate_feedback": new_feedback,
+        "briefing_package": updated_briefing,
+        "summon_budget": budget - 1,
+        "summons_used": used + 1,
+        "events": [f"Summon resolved: {decision_text[:60]}"],
+    }
+
+
 def route_gate(state: FirmState) -> str:
     decision = state.get("gate_decision", "NEEDS_REVISION")
     if decision in ("APPROVED", "PHASE_COMPLETE"):
@@ -694,9 +1817,16 @@ def route_gate(state: FirmState) -> str:
     elif decision == "FAILED":
         return "recruiter_spawn"
     else:
-        if state.get("revision_count", 0) >= REVISION_CAP:
+        rev = state.get("revision_count", 0)
+        if rev >= REVISION_CAP:
             ui.log_event(f"[red]Revision cap ({REVISION_CAP}) reached — forcing end[/red]")
             return "summarize"
+        # Trigger reactive summon when deeply stuck and budget allows
+        if rev >= _SUMMON_TRIGGER_DEPTH and state.get("summon_budget", 0) > 0:
+            ui.log_event(
+                f"[yellow]Gate[/yellow] stuck at revision {rev} — reactive summon trigger"
+            )
+            return "summon"
         return "manager_plan"
 
 
@@ -714,31 +1844,49 @@ async def manager_plan_revision_node(state: FirmState) -> dict:
 def build_graph():
     g = StateGraph(FirmState)
 
+    g.add_node("router",                router_node)
+    g.add_node("consult",               consult_node)
     g.add_node("manager_plan",          manager_plan_node)
-    g.add_node("exploration",           exploration_node)
-    g.add_node("research",              research_node)
+    g.add_node("explore_and_research",  explore_and_research_node)
     g.add_node("deliberation",          deliberation_node)
     g.add_node("manager_plan_revision", manager_plan_revision_node)
     g.add_node("rejector_plan",         rejector_plan_node)
     g.add_node("recruiter_spawn",       recruiter_spawn_node)
     g.add_node("secretary",             secretary_node)
     g.add_node("workers",               workers_node)
+    g.add_node("tripwire_check",        tripwire_check_node)
+    g.add_node("summon",                summon_node)
+    g.add_node("worker_verify",         worker_verify_node)
+    g.add_node("worker_revise",         worker_revise_node)
+    g.add_node("worker_targeted_assist", worker_targeted_assist_node)
     g.add_node("verify",                verify_node)
     g.add_node("gate",                  gate_node)
     g.add_node("phase_review",          phase_review_node)
     g.add_node("cleanup",               cleanup_node)
     g.add_node("advance_phase",         advance_phase_node)
+    g.add_node("drift_detector",        drift_detector_node)
+    g.add_node("manager_refocus",       manager_refocus_node)
     g.add_node("phase_pivot",           phase_pivot_node)
     g.add_node("readme",                readme_node)
     g.add_node("summarize",             summarize_node)
 
-    g.set_entry_point("manager_plan")
+    g.set_entry_point("router")
 
-    # Initial plan: Manager → Scenario Explorer → Research → Chamber → Rejector
-    g.add_edge("manager_plan",  "exploration")
-    g.add_edge("exploration",   "research")
-    g.add_edge("research",      "deliberation")
-    g.add_edge("deliberation",  "rejector_plan")
+    # Router: classify task → DIRECT (end inline) | CONSULT → consult_node | BUILD → manager_plan
+    g.add_conditional_edges("router", route_router, {
+        "end":          END,
+        "consult":      "consult",
+        "manager_plan": "manager_plan",
+    })
+    g.add_conditional_edges("consult", route_consult, {
+        "manager_plan": "manager_plan",
+        "end":          END,
+    })
+
+    # Initial plan: Manager → [Exploration + Research in parallel] → Chamber → Rejector
+    g.add_edge("manager_plan",         "explore_and_research")
+    g.add_edge("explore_and_research", "deliberation")
+    g.add_edge("deliberation",         "rejector_plan")
     g.add_conditional_edges("rejector_plan", route_rejector_plan, {
         "recruiter_spawn":        "recruiter_spawn",
         "manager_plan_revision":  "manager_plan_revision",
@@ -746,16 +1894,31 @@ def build_graph():
     # Revision path bypasses exploration+research+deliberation — straight back to Rejector
     g.add_edge("manager_plan_revision", "rejector_plan")
 
-    # Execution: Recruiter → Secretary → Workers → Verify → Gate → phase_review
+    # Execution: Recruiter → Secretary → Workers → tripwire_check → [summon | worker_verify]
     g.add_edge("recruiter_spawn", "secretary")
     g.add_edge("secretary",       "workers")
-    g.add_edge("workers",         "verify")
+    g.add_edge("workers",         "tripwire_check")
+    g.add_conditional_edges("tripwire_check", route_tripwire, {
+        "verify":       "worker_verify",   # CLEAR — proceed to per-worker verify
+        "summon":       "summon",          # TRIPWIRE hit — proactive summon
+    })
+    # After summon (proactive or reactive), replan with resolution artifact
+    g.add_edge("summon", "manager_plan_revision")
+
+    g.add_conditional_edges("worker_verify", route_worker_verify, {
+        "verify":                 "verify",
+        "worker_revise":          "worker_revise",
+        "worker_targeted_assist": "worker_targeted_assist",
+    })
+    g.add_edge("worker_revise",           "worker_verify")
+    g.add_edge("worker_targeted_assist",  "verify")
     g.add_edge("verify",          "gate")
     g.add_conditional_edges("gate", route_gate, {
-        "phase_review":          "phase_review",   # APPROVED or PHASE_COMPLETE
+        "phase_review":          "phase_review",      # APPROVED or PHASE_COMPLETE
         "manager_plan":          "manager_plan_revision",
         "recruiter_spawn":       "recruiter_spawn",
-        "summarize":             "summarize",       # revision cap hit
+        "summarize":             "summarize",          # revision cap hit
+        "summon":                "summon",             # reactive summon (deeply stuck)
     })
 
     # Chamber review: → [cleanup→advance/readme | recruiter_spawn for rework]
@@ -770,8 +1933,14 @@ def build_graph():
         "readme":        "readme",
     })
 
-    # Phase transition: advance → pivot → [recruiter_spawn | manager_plan_revision]
-    g.add_edge("advance_phase", "phase_pivot")
+    # Phase transition: advance → drift_detector → [phase_pivot | manager_refocus]
+    g.add_edge("advance_phase", "drift_detector")
+    g.add_conditional_edges("drift_detector", route_drift_detector, {
+        "phase_pivot":    "phase_pivot",
+        "manager_refocus": "manager_refocus",
+    })
+    g.add_edge("manager_refocus", "recruiter_spawn")
+
     g.add_conditional_edges("phase_pivot", route_phase_pivot, {
         "recruiter_spawn":       "recruiter_spawn",
         "manager_plan_revision": "manager_plan_revision",

@@ -17,6 +17,7 @@ Requires:  pip install PySide6 qasync
 
 from __future__ import annotations
 
+import asyncio
 import html as _html
 import re
 from datetime import datetime
@@ -24,11 +25,11 @@ from pathlib import Path
 from typing import Literal
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QTextCursor
+from PySide6.QtGui import QCloseEvent, QTextCursor
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QFileDialog, QFrame,
-    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
-    QPushButton, QPlainTextEdit, QScrollArea, QSizePolicy,
+    QApplication, QCheckBox, QDialog, QFileDialog, QFrame,
+    QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
+    QPushButton, QPlainTextEdit, QScrollArea, QSizePolicy, QSpinBox,
     QSplitter, QTextEdit, QVBoxLayout, QWidget,
 )
 
@@ -164,6 +165,18 @@ QLineEdit {{
     border-radius: 4px;
     padding: 5px 8px;
     color: {_FG};
+}}
+QSpinBox {{
+    background-color: {_SURFACE};
+    border: 1px solid {_COMMENT};
+    border-radius: 4px;
+    padding: 4px 6px;
+    color: {_FG};
+}}
+QSpinBox::up-button, QSpinBox::down-button {{
+    width: 16px;
+    background: {_COMMENT};
+    border-radius: 2px;
 }}
 QScrollArea {{
     border: none;
@@ -321,6 +334,7 @@ class FirmWindow(QMainWindow):
     ├─ BOTTOM band ─────────────────────────────────────────────┤
     │  Gate bar           (hidden until first decision)         │
     │  Event / Summarizer log                                   │
+    │  Input bar          (always visible)                      │
     └───────────────────────────────────────────────────────────┘
 
     The splitter bands have setChildrenCollapsible(False) so every section
@@ -335,6 +349,7 @@ class FirmWindow(QMainWindow):
         self.setMinimumSize(960, 640)
 
         self._cards: dict[str, WorkerCard] = {}
+        self._send_callback = None   # injected by FirmDisplay
         self._build_ui()
 
     # ── Build ─────────────────────────────────────────────────────────────────
@@ -453,7 +468,7 @@ class FirmWindow(QMainWindow):
         return w
 
     def _build_bottom_band(self) -> QWidget:
-        """Gate bar + event log — always visible at the bottom of the window."""
+        """Gate bar + event log + input bar — always visible at the bottom of the window."""
         w = QWidget()
         w.setMinimumHeight(100)
         layout = QVBoxLayout(w)
@@ -481,7 +496,39 @@ class FirmWindow(QMainWindow):
         ev_inner.addWidget(self._event_edit)
         layout.addWidget(self._event_box, 1)
 
+        # Input bar — always visible; sends messages to the conversation loop
+        input_row = QHBoxLayout()
+        input_row.setSpacing(6)
+        self._input_line = QLineEdit()
+        self._input_line.setPlaceholderText(
+            "Ask a question, describe a task, or say 'build it'…")
+        self._input_line.returnPressed.connect(self._on_send)
+        self._input_line.setFixedHeight(34)
+        self._send_btn = QPushButton("Send")
+        self._send_btn.setFixedHeight(34)
+        self._send_btn.setFixedWidth(72)
+        self._send_btn.clicked.connect(self._on_send)
+
+        input_row.addWidget(self._input_line, 1)
+        input_row.addWidget(self._send_btn)
+        layout.addLayout(input_row)
+
         return w
+
+    def _on_send(self) -> None:
+        text = self._input_line.text().strip()
+        if text and self._send_callback is not None:
+            self._input_line.clear()
+            self._send_callback(text)
+
+    def set_input_enabled(self, enabled: bool) -> None:
+        self._input_line.setEnabled(enabled)
+        self._send_btn.setEnabled(enabled)
+        if not enabled:
+            self._input_line.setPlaceholderText("Processing… please wait")
+        else:
+            self._input_line.setPlaceholderText(
+                "Ask a question, describe a task, or say 'build it'…")
 
     # ── Public update methods (called by FirmDisplay) ─────────────────────────
 
@@ -549,23 +596,73 @@ class FirmWindow(QMainWindow):
             # Linger 1.8 s so the user can see the final status before it disappears
             QTimer.singleShot(1800, card.deleteLater)
 
+    def clear_all_panels(self) -> None:
+        """Wipe every live panel so the completion banner stands alone."""
+        self._manager_edit.clear()
+        self._manager_box.setTitle("MANAGER — PLANNING")
+        self._manager_box.setStyleSheet(_group_style(_CYAN, _CYAN))
+        self._rejector_edit.clear()
+        self._rejector_box.setVisible(False)
+        self._recruiter_edit.clear()
+        self._event_edit.clear()
+        self._gate_label.setVisible(False)
+        for card in list(self._cards.values()):
+            card.deleteLater()
+        self._cards.clear()
+
+    def show_task_complete(self, message: str, is_error: bool = False) -> None:
+        """Clear all panels and display a loud completion / error banner."""
+        self.clear_all_panels()
+        color = _RED if is_error else _GREEN
+        title = "TASK FAILED" if is_error else "TASK FINISHED"
+        self._event_box.setTitle(f"SUMMARIZER — {title}")
+        self._event_box.setStyleSheet(_group_style(color, color))
+        _append_html(
+            self._event_edit,
+            f'<br><span style="color:{color}; font-size:22px; font-weight:bold;">'
+            f'{_html.escape(message)}'
+            f'</span><br>'
+        )
+
 
 # ── StartupDialog ─────────────────────────────────────────────────────────────
 
 class StartupDialog(QDialog):
-    """Collect task + workspace before the firm launches."""
+    """
+    Collect task + workspace + per-model context lengths before the firm starts.
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    Shown non-modally (via .show()) so the asyncio event loop can run a
+    background model scan concurrently.  The caller awaits ``accepted_future``
+    instead of calling .exec().
+    """
+
+    def __init__(
+        self,
+        initial_ctx: dict[str, int] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle("AI Firm — New Task")
-        self.setMinimumWidth(560)
-        self.setModal(True)
+        self.setMinimumWidth(640)
+        # Non-modal: shown via .show(), not .exec()
+
+        # Async handshake — awaited by _startup_and_run in main.py
+        self._accepted_future: asyncio.Future = asyncio.get_event_loop().create_future()
+
+        # Context-length / enable-disable state
+        self._ctx_spinboxes: dict[str, QSpinBox] = {}
+        self._ctx_checkboxes: dict[str, QCheckBox] = {}
+        self._ctx_labels: dict[str, QLabel] = {}
+        self._ctx_grid: QGridLayout | None = None
+        self._next_row: int = 0
+        self._scan_status_lbl: QLabel | None = None
+        self._rescan_callback = None  # set by main.py; called with no args
 
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
         layout.setContentsMargins(24, 24, 24, 24)
 
-        # Heading
+        # ── Heading ───────────────────────────────────────────────────────────
         heading = QLabel(
             f'<span style="font-size:20px; color:{_CYAN}; font-weight:bold;">'
             f'AI Firm</span>'
@@ -580,7 +677,7 @@ class StartupDialog(QDialog):
         layout.addWidget(sub)
         layout.addSpacing(8)
 
-        # Task input (multiline so long prompts are comfortable)
+        # ── Task input ────────────────────────────────────────────────────────
         lbl_task = QLabel("Task description")
         lbl_task.setStyleSheet(f"color: {_FG}; font-weight: bold;")
         layout.addWidget(lbl_task)
@@ -595,7 +692,7 @@ class StartupDialog(QDialog):
         )
         layout.addWidget(self._task_edit)
 
-        # Workspace picker
+        # ── Workspace picker ──────────────────────────────────────────────────
         lbl_ws = QLabel("Workspace directory  (files will be written here)")
         lbl_ws.setStyleSheet(f"color: {_FG}; font-weight: bold;")
         layout.addWidget(lbl_ws)
@@ -610,7 +707,57 @@ class StartupDialog(QDialog):
         ws_row.addWidget(browse_btn)
         layout.addLayout(ws_row)
 
-        # Error label
+        # ── Context-length group ──────────────────────────────────────────────
+        ctx_group = QGroupBox("Context lengths  (num_ctx per model)")
+        ctx_group.setStyleSheet(_group_style(_COMMENT, _COMMENT))
+        ctx_outer = QVBoxLayout(ctx_group)
+        ctx_outer.setContentsMargins(8, 8, 8, 8)
+        ctx_outer.setSpacing(4)
+
+        # Status line + rescan button row
+        status_row = QHBoxLayout()
+        status_row.setSpacing(8)
+
+        self._scan_status_lbl = QLabel("Checking for installed models…")
+        self._scan_status_lbl.setStyleSheet(
+            f"color: {_COMMENT}; font-size: 11px; font-style: italic;"
+        )
+        status_row.addWidget(self._scan_status_lbl, 1)
+
+        self._rescan_btn = QPushButton("Rescan Models")
+        self._rescan_btn.setFixedHeight(26)
+        self._rescan_btn.setToolTip(
+            "Re-scan installed Ollama models using the context lengths above"
+        )
+        self._rescan_btn.clicked.connect(self._on_rescan)
+        status_row.addWidget(self._rescan_btn)
+
+        ctx_outer.addLayout(status_row)
+
+        # Scrollable grid for per-model rows (populated dynamically)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setMaximumHeight(160)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        container = QWidget()
+        self._ctx_grid = QGridLayout(container)
+        self._ctx_grid.setContentsMargins(4, 4, 4, 4)
+        self._ctx_grid.setHorizontalSpacing(8)
+        self._ctx_grid.setVerticalSpacing(4)
+        self._ctx_grid.setColumnStretch(0, 0)  # checkbox
+        self._ctx_grid.setColumnStretch(1, 1)  # model name
+        self._ctx_grid.setColumnStretch(2, 0)  # spinbox
+        scroll.setWidget(container)
+        ctx_outer.addWidget(scroll)
+        layout.addWidget(ctx_group)
+
+        # Populate immediately from initial_ctx (cache / known hardcoded values)
+        if initial_ctx:
+            for name, ctx_val in sorted(initial_ctx.items()):
+                self.add_model_row(name, ctx_val)
+
+        # ── Error label ───────────────────────────────────────────────────────
         self._err = QLabel()
         self._err.setStyleSheet(f"color: {_RED};")
         self._err.setWordWrap(True)
@@ -619,7 +766,7 @@ class StartupDialog(QDialog):
 
         layout.addSpacing(8)
 
-        # Start button
+        # ── Start button ──────────────────────────────────────────────────────
         self._start_btn = QPushButton("Start Firm")
         self._start_btn.setStyleSheet(
             f"QPushButton {{ background: {_BLUE}; color: {_BG}; font-weight: bold;"
@@ -630,6 +777,71 @@ class StartupDialog(QDialog):
         self._start_btn.clicked.connect(self._validate_and_accept)
         layout.addWidget(self._start_btn, 0, Qt.AlignmentFlag.AlignCenter)
 
+    # ── Dynamic scan updates ──────────────────────────────────────────────────
+
+    def add_model_row(self, name: str, ctx: int, description: str = "") -> None:
+        """Add a model row to the context grid (idempotent — skips duplicates)."""
+        if name in self._ctx_spinboxes or self._ctx_grid is None:
+            return
+
+        cb = QCheckBox()
+        cb.setChecked(True)
+        cb.setFixedWidth(20)
+        cb.setToolTip("Uncheck to exclude this model from the session")
+
+        lbl = QLabel(name)
+        lbl.setStyleSheet(f"color: {_FG}; font-size: 11px;")
+        lbl.setToolTip(description if description else name)
+
+        sb = QSpinBox()
+        sb.setRange(512, 131072)
+        sb.setSingleStep(1024)
+        sb.setValue(ctx)
+        sb.setFixedWidth(100)
+        sb.setAlignment(Qt.AlignmentFlag.AlignRight)
+        sb.setToolTip("KV-cache context window size (tokens)")
+
+        def _on_toggle(checked: bool) -> None:
+            lbl.setEnabled(checked)
+            sb.setEnabled(checked)
+
+        cb.toggled.connect(_on_toggle)
+
+        self._ctx_grid.addWidget(cb,  self._next_row, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._ctx_grid.addWidget(lbl, self._next_row, 1, Qt.AlignmentFlag.AlignVCenter)
+        self._ctx_grid.addWidget(sb,  self._next_row, 2, Qt.AlignmentFlag.AlignVCenter)
+
+        self._ctx_checkboxes[name] = cb
+        self._ctx_labels[name] = lbl
+        self._ctx_spinboxes[name] = sb
+        self._next_row += 1
+
+    def update_model_description(self, name: str, description: str) -> None:
+        """Set or update the description tooltip for an existing model row."""
+        lbl = self._ctx_labels.get(name)
+        if lbl and description:
+            lbl.setToolTip(description)
+
+    @property
+    def disabled_models(self) -> set[str]:
+        """Names of models the user has unchecked (excluded from this session)."""
+        return {name for name, cb in self._ctx_checkboxes.items() if not cb.isChecked()}
+
+    def _on_rescan(self) -> None:
+        if self._rescan_callback is not None:
+            self._rescan_callback()
+
+    def set_rescan_enabled(self, enabled: bool) -> None:
+        self._rescan_btn.setEnabled(enabled)
+
+    def set_scan_status(self, msg: str) -> None:
+        """Update the status label (strips Rich markup, safe to call from async)."""
+        if self._scan_status_lbl is not None:
+            plain = re.sub(r"\[[^\]]*\]", "", msg)
+            self._scan_status_lbl.setText(plain)
+
+    # ── Internal ──────────────────────────────────────────────────────────────
+
     def _browse(self) -> None:
         d = QFileDialog.getExistingDirectory(
             self, "Select workspace", self._ws_edit.text())
@@ -637,7 +849,6 @@ class StartupDialog(QDialog):
             self._ws_edit.setText(d)
 
     def _validate_and_accept(self) -> None:
-        # Import here to avoid top-level circular-import risk
         from core.workspace import check_safety
 
         task = self._task_edit.toPlainText().strip()
@@ -656,11 +867,21 @@ class StartupDialog(QDialog):
             return
 
         self._err.setVisible(False)
-        self.accept()
+        if not self._accepted_future.done():
+            self._accepted_future.set_result(True)
+        self.hide()
 
     def _show_err(self, msg: str) -> None:
         self._err.setText(msg)
         self._err.setVisible(True)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        """Closing the dialog (X button) signals rejection."""
+        if not self._accepted_future.done():
+            self._accepted_future.set_result(False)
+        event.accept()
+
+    # ── Properties ────────────────────────────────────────────────────────────
 
     @property
     def task(self) -> str:
@@ -669,6 +890,12 @@ class StartupDialog(QDialog):
     @property
     def workspace(self) -> Path:
         return Path(self._ws_edit.text().strip())
+
+    @property
+    def context_lengths(self) -> dict[str, int]:
+        """Return the user-edited context size for every model row."""
+        return {name: sb.value() for name, sb in self._ctx_spinboxes.items()}
+
 
 
 # ── FirmDisplay — public API (mirrors core/display.py) ───────────────────────
@@ -690,18 +917,34 @@ class FirmDisplay:
         self._window: FirmWindow | None = None
         self._manager_lines: list[str] = []
         self._manager_mode: str = "PLANNING"
+        self._input_queue: asyncio.Queue = asyncio.Queue()
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
     def start(self, task: str) -> None:
         if self._window is None:
             raise RuntimeError("FirmDisplay.start() called before _window was set")
+        self._window._send_callback = self._input_queue.put_nowait
         self._window.set_header(task)
         self._window.show()
 
     def stop(self) -> None:
         # Window stays open for post-run inspection; user closes it manually.
         pass
+
+    async def get_user_input(self) -> str:
+        """Await the next message typed into the input bar."""
+        if self._window:
+            self._window.set_input_enabled(True)
+        return await self._input_queue.get()
+
+    def set_input_enabled(self, enabled: bool) -> None:
+        if self._window:
+            self._window.set_input_enabled(enabled)
+
+    def show_task_complete(self, message: str, is_error: bool = False) -> None:
+        if self._window:
+            self._window.show_task_complete(message, is_error=is_error)
 
     def _refresh(self) -> None:
         pass  # Qt redraws widgets automatically — no manual refresh
@@ -777,7 +1020,7 @@ class FirmDisplay:
                 f'<span style="color:{_COMMENT}">{_now()}</span>  '
                 f'<b><span style="color:{color}">{_html.escape(decision)}</span></b>  '
                 f'<span style="color:{_COMMENT}">[{_html.escape(phase)}]</span>  '
-                f'{_html.escape(feedback[:400])}'
+                f'{_html.escape(feedback)}'
             )
 
     def set_gate(self, decision: str, detail: str = "") -> None:

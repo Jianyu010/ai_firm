@@ -6,7 +6,7 @@ import json
 import re
 from core.ollama_client import chat, load_prompt
 
-MODEL = "qwen2.5-coder:32b"   # reliable structured output
+from core.models import get_model
 _SYSTEM = load_prompt("secretary")
 
 
@@ -47,9 +47,11 @@ def _parse_roles(raw: str, original: list[dict]) -> list[dict]:
     return original
 
 
-async def clarify(roles: list[dict]) -> list[dict]:
+async def clarify(roles: list[dict], gate_feedback: str = "") -> list[dict]:
     """
     Takes role specs from the Recruiter and sharpens task/output_format wording.
+    When gate_feedback is provided (revision cycle), maps each specific Gate issue
+    to the role(s) responsible for fixing it.
     Returns the same roles with improved field text. Never changes structure or intent.
     Falls back to original roles if LLM output is unparseable.
     """
@@ -57,15 +59,23 @@ async def clarify(roles: list[dict]) -> list[dict]:
         return roles
 
     roles_json = json.dumps(roles, indent=2)
+    gate_section = (
+        f"\n\n## Gate Rejection Feedback (revision cycle — inject fixes into relevant roles)\n"
+        f"{gate_feedback}\n\n"
+        f"For each issue in the Gate feedback, identify which role is responsible and append "
+        f"a specific 'MUST FIX:' line to that role's task field. Do not add fixes to unrelated roles."
+        if gate_feedback else ""
+    )
     messages = [
         {
             "role": "user",
             "content": (
-                f"## Role Specs\n```json\n{roles_json}\n```\n\n"
+                f"## Role Specs\n```json\n{roles_json}\n```\n"
+                f"{gate_section}\n\n"
                 "Sharpen the task and output_format fields to be specific and precise. "
                 "Return only the improved JSON array."
             ),
         }
     ]
-    raw = await chat(MODEL, _SYSTEM, messages)
+    raw = await chat(get_model("secretary"), _SYSTEM, messages)
     return _parse_roles(raw, original=roles)

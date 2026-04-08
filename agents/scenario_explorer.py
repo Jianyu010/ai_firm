@@ -1,6 +1,5 @@
 from core.ollama_client import chat, load_prompt
-
-MODEL = "llama3.3:70b"
+from core.models import get_model
 _SYSTEM = load_prompt("scenario_explorer")
 
 
@@ -17,4 +16,4 @@ async def explore(task: str, plan: str) -> str:
             ),
         }
     ]
-    return await chat(MODEL, _SYSTEM, messages)
+    return await chat(get_model("scenario_explorer"), _SYSTEM, messages)

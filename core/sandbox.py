@@ -1,6 +1,7 @@
 import asyncio
 import re
 import os
+import sys
 from pathlib import Path
 
 _workspace: Path | None = None
@@ -78,7 +79,7 @@ async def run(worker_output: str, role_id: str = "output", timeout: int = 30) ->
 
     try:
         proc = await asyncio.create_subprocess_exec(
-            "python3", str(runner),
+            sys.executable, str(runner),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=str(ws),
