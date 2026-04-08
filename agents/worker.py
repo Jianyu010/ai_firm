@@ -1,11 +1,13 @@
 import asyncio
 import os
+import sys
 from pathlib import Path
 
 import httpx
 
 from core.ollama_client import chat_with_tools
 from core.sandbox import get_workspace
+from core import firm_memory
 
 # ── Tool definitions (sent to model as JSON schema) ───────────────────────────
 
@@ -167,7 +169,7 @@ async def _execute_tool(name: str, args: dict, workspace: Path, files_written: l
         code = args.get("code", "")
         timeout = int(args.get("timeout", 30))
         proc = await asyncio.create_subprocess_exec(
-            "python3", "-c", code,
+            sys.executable, "-c", code,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=str(workspace),
@@ -239,9 +241,32 @@ async def execute(role: dict, prior_outputs: list[dict] | None = None, on_tool_c
 
     files_written: list[str] = []
 
+    constitution = firm_memory.get_constitution()
+    constitution_section = (
+        f"## Task Constitution (read-only — do not modify)\n{constitution}\n\n---\n\n"
+        if constitution else ""
+    )
+    gate_feedback = role.get("_gate_feedback", "")
+    gate_section = (
+        f"\n\n## GATE REVISION REQUIREMENTS — YOU MUST FIX EVERY ITEM BELOW BEFORE PROCEEDING\n"
+        f"{gate_feedback}\n"
+        if gate_feedback else ""
+    )
+    verify_error = role.get("_verify_error", "")
+    verify_section = (
+        f"\n\n## VERIFICATION FAILURE — FIX ONLY THIS ERROR\n"
+        f"Your code failed automated verification with the following error:\n\n"
+        f"```\n{verify_error}\n```\n\n"
+        f"Fix ONLY the error shown above. Do not change anything else. "
+        f"Re-write the corrected file(s) using write_file.\n"
+        if verify_error else ""
+    )
     system = (
+        f"{constitution_section}"
         f"{role['backstory']}\n\n"
-        f"## Your Deliverable\n{role['output_format']}\n\n"
+        f"## Your Deliverable\n{role['output_format']}\n"
+        f"{gate_section}"
+        f"{verify_section}\n"
         f"## Workspace\n"
         f"Project directory: `{workspace}`\n"
         f"Use the provided tools to write source files, read existing files, and verify your work. "

@@ -5,8 +5,7 @@ Uses fetch_url as its only tool — no file writes, no code execution.
 """
 import httpx
 from core.ollama_client import chat_with_tools, load_prompt
-
-MODEL = "qwen2.5-coder:32b"
+from core.models import get_model
 _SYSTEM = load_prompt("researcher")
 
 _FETCH_TOOL = [
@@ -78,7 +77,7 @@ async def research(task: str, plan: str, scenarios: str = "") -> str:
     )
 
     result, _ = await chat_with_tools(
-        MODEL,
+        get_model("researcher"),
         _SYSTEM,
         [{"role": "user", "content": context}],
         tools=_FETCH_TOOL,

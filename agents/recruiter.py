@@ -1,9 +1,7 @@
 import json
 import re
 from core.ollama_client import chat, load_prompt
-from core.models import format_for_recruiter
-
-MODEL = "llama3.3:70b"
+from core.models import format_for_recruiter, get_model
 _SYSTEM = load_prompt("recruiter")
 
 
@@ -47,42 +45,66 @@ def _parse_roles(raw: str) -> list[dict]:
     ]
 
 
-async def _consolidate(roles: list[dict], allowed_models: list[dict] | None = None) -> list[dict]:
-    """
-    Second-pass: merge redundant or overlapping roles from the initial draft.
-    Only fires when the initial draft has more than 3 roles.
-    Returns the original list unchanged if the LLM produces an equal or larger set.
-    """
-    if len(roles) <= 3:
-        return roles
 
+async def respawn_failed(
+    failed_role: dict,
+    error: str,
+    plan: str,
+    allowed_models: list[dict] | None = None,
+) -> dict | None:
+    """
+    Given a role that failed and its error message, produce a corrected single role spec.
+    Returns None if a fix cannot be determined.
+    Common fixes attempted by the LLM:
+    - model doesn't support tools → switch to qwen2.5-coder:32b
+    - task too complex → simplify or narrow scope
+    - dependency missing → fix receives_from
+    """
     model_section = (
         f"\n\n{format_for_recruiter(allowed_models)}"
         if allowed_models
         else ""
     )
-    raw_roles = json.dumps(roles, indent=2)
     messages = [
         {
             "role": "user",
             "content": (
-                f"Here is a draft team of {len(roles)} roles:\n\n{raw_roles}\n\n"
-                "Merge any roles that are redundant, overlapping, or could be done "
-                "sequentially by one worker. Do NOT merge roles that genuinely require "
-                "different models or truly parallel execution.\n"
-                "When merging, combine the tasks and output_format descriptions into "
-                "the surviving role. Update receives_from to reflect any merges.\n"
+                f"## Plan\n{plan}\n\n"
+                f"## Failed Role\n{json.dumps(failed_role, indent=2)}\n\n"
+                f"## Error\n{error}\n\n"
                 f"{model_section}\n\n"
-                "Output only the consolidated JSON array."
+                "This worker failed with the above error. Produce a single corrected role spec "
+                "that addresses the failure. Common fixes:\n"
+                "- If the model does not support tools, switch to `qwen2.5-coder:32b`\n"
+                "- If the task is too broad, narrow or simplify the scope\n"
+                "- If there is a dependency issue, fix `receives_from`\n\n"
+                "Output only a single JSON object (not an array). Keep the same `role_id`."
             ),
         }
     ]
-    raw = await chat(MODEL, _SYSTEM, messages)
-    consolidated = _parse_roles(raw)
-    # Safety: if LLM hallucinated extras or returned nothing useful, keep original
-    if not consolidated or len(consolidated) >= len(roles):
-        return roles
-    return consolidated
+    raw = await chat(get_model("recruiter"), _SYSTEM, messages)
+
+    # Try parsing as single object first, then as array[0]
+    for attempt in (raw.strip(), ):
+        try:
+            obj = json.loads(attempt)
+            if isinstance(obj, dict) and "role_id" in obj:
+                return obj
+            if isinstance(obj, list) and obj and isinstance(obj[0], dict):
+                return obj[0]
+        except json.JSONDecodeError:
+            pass
+
+    match = re.search(r"\{.*\}", raw, re.DOTALL)
+    if match:
+        try:
+            obj = json.loads(match.group())
+            if isinstance(obj, dict) and "role_id" in obj:
+                return obj
+        except json.JSONDecodeError:
+            pass
+
+    return None  # Recruiter couldn't produce a fix — escalate to Manager
 
 
 async def spawn(plan: str, phase: int = 1, allowed_models: list[dict] | None = None) -> list[dict]:
@@ -105,7 +127,5 @@ async def spawn(plan: str, phase: int = 1, allowed_models: list[dict] | None = N
             ),
         }
     ]
-    raw = await chat(MODEL, _SYSTEM, messages)
-    roles = _parse_roles(raw)
-    roles = await _consolidate(roles, allowed_models)
-    return roles
+    raw = await chat(get_model("recruiter"), _SYSTEM, messages)
+    return _parse_roles(raw)

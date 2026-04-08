@@ -6,9 +6,7 @@ Each non-final round requires proposing at least one new "what if" alternative.
 """
 import asyncio
 from core.ollama_client import chat, load_prompt
-
-MODEL_PRODUCT = "llama3.3:70b"
-MODEL_TECH    = "qwen2.5-coder:32b"
+from core.models import get_model
 MAX_ROUNDS    = 8
 
 _PRODUCT_SYSTEM = load_prompt("product_champion")
@@ -18,6 +16,7 @@ _TECH_SYSTEM    = load_prompt("tech_perfectionist")
 async def _speak(
     system: str,
     model: str,
+    role: str,   # "product" | "tech"
     task: str,
     plan: str,
     transcript: str,
@@ -28,7 +27,7 @@ async def _speak(
 ) -> str:
     content = f"## Task\n{task}\n\n## Current Plan\n{plan}\n\n"
     if scenarios:
-        content += f"## Seed Approaches (you may propose new ones beyond these)\n{scenarios}\n\n"
+        content += f"## Seed Approaches\n{scenarios}\n\n"
     if research:
         content += f"## Competitor Research\n{research}\n\n"
     if transcript:
@@ -40,17 +39,23 @@ async def _speak(
             "Begin your response with your CONSENSUS label (`PRODUCT CONSENSUS:` or `TECH CONSENSUS:`), "
             "then list the definitive requirements that must be added to the plan."
         )
-    elif round_num == 1 and scenarios:
-        content += (
-            "Round 1: Pick your preferred design direction from the seed approaches, or propose a new one "
-            "not in the seeds. State the specific requirements your preferred direction implies."
-        )
+    elif round_num == 1:
+        if role == "product":
+            content += (
+                "Assume this plan fails. From a product and user perspective, explain specifically "
+                "why it will fail. Be concrete."
+            )
+        else:
+            content += (
+                "Assume this plan fails. From an implementation and technical perspective, explain "
+                "specifically why it will fail. Be concrete."
+            )
     else:
         content += (
-            "First: propose at least one 'what if we did X instead?' alternative that has not yet been "
-            "considered in the discussion. Then respond to the prior discussion and refine your position.\n\n"
-            "When you are ready to converge, begin your response with your CONSENSUS label "
-            "(`PRODUCT CONSENSUS:` or `TECH CONSENSUS:`) and list the definitive requirements."
+            "Given the failure modes identified, propose a concrete revision to the plan that addresses them. "
+            "If you agree with the direction emerging from the discussion, begin your response with your "
+            "CONSENSUS label (`PRODUCT CONSENSUS:` or `TECH CONSENSUS:`) and state the definitive revision. "
+            "Otherwise continue the discussion with a concrete counter-proposal."
         )
 
     return await chat(model, system, [{"role": "user", "content": content}])
@@ -76,8 +81,8 @@ async def deliberate(
         prior = "\n\n".join(transcript_parts)
 
         product_text, tech_text = await asyncio.gather(
-            _speak(_PRODUCT_SYSTEM, MODEL_PRODUCT, task, plan, prior, scenarios, research, r, force_final),
-            _speak(_TECH_SYSTEM,    MODEL_TECH,    task, plan, prior, scenarios, research, r, force_final),
+            _speak(_PRODUCT_SYSTEM, get_model("product_champion"), "product", task, plan, prior, scenarios, research, r, force_final),
+            _speak(_TECH_SYSTEM,    get_model("detail_technician"),    "tech",    task, plan, prior, scenarios, research, r, force_final),
         )
 
         transcript_parts.append(f"### Round {r} — Product Champion\n{product_text}")
@@ -136,8 +141,8 @@ async def review_phase(
     messages = [{"role": "user", "content": content}]
 
     product_text, tech_text = await asyncio.gather(
-        chat(MODEL_PRODUCT, _PRODUCT_SYSTEM, messages),
-        chat(MODEL_TECH,    _TECH_SYSTEM,    messages),
+        chat(get_model("product_champion"), _PRODUCT_SYSTEM, messages),
+        chat(get_model("detail_technician"),    _TECH_SYSTEM,    messages),
     )
 
     if on_review:
