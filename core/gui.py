@@ -350,6 +350,8 @@ class FirmWindow(QMainWindow):
 
         self._cards: dict[str, WorkerCard] = {}
         self._send_callback = None   # injected by FirmDisplay
+        self._build_mode: bool = False
+        self._workspace: str = ""
         self._build_ui()
 
     # ── Build ─────────────────────────────────────────────────────────────────
@@ -369,6 +371,34 @@ class FirmWindow(QMainWindow):
             f" padding: 4px 0; border-bottom: 1px solid {_COMMENT};"
         )
         root_layout.addWidget(self._header)
+
+        # Git alert banner (hidden by default) ────────────────────────────────
+        self._git_banner = QFrame()
+        self._git_banner.setStyleSheet(
+            f"QFrame {{ background-color: {_SURFACE}; border: 1px solid {_YELLOW};"
+            f" border-radius: 4px; padding: 4px; }}"
+        )
+        git_layout = QHBoxLayout(self._git_banner)
+        git_layout.setContentsMargins(6, 4, 6, 4)
+        git_layout.setSpacing(6)
+        self._git_alert_label = QLabel("")
+        self._git_alert_label.setStyleSheet(f"color: {_YELLOW};")
+        self._git_alert_label.setWordWrap(True)
+        self._git_url_edit = QLineEdit()
+        self._git_url_edit.setPlaceholderText("https://github.com/user/repo.git")
+        self._git_url_edit.setFixedWidth(280)
+        self._git_connect_btn = QPushButton("Connect")
+        self._git_connect_btn.setFixedWidth(80)
+        self._git_connect_btn.clicked.connect(self._on_git_connect)
+        self._git_dismiss_btn = QPushButton("×")
+        self._git_dismiss_btn.setFixedWidth(28)
+        self._git_dismiss_btn.clicked.connect(self.hide_git_alert)
+        git_layout.addWidget(self._git_alert_label, 1)
+        git_layout.addWidget(self._git_url_edit)
+        git_layout.addWidget(self._git_connect_btn)
+        git_layout.addWidget(self._git_dismiss_btn)
+        self._git_banner.setVisible(False)
+        root_layout.addWidget(self._git_banner)
 
         # Vertical splitter — three fixed bands ───────────────────────────────
         vsplit = QSplitter(Qt.Orientation.Vertical)
@@ -517,18 +547,76 @@ class FirmWindow(QMainWindow):
 
     def _on_send(self) -> None:
         text = self._input_line.text().strip()
-        if text and self._send_callback is not None:
+        if not text:
+            return
+        # Workstream 4B: In BUILD mode, inject as user directive instead of queuing
+        if self._build_mode:
+            from core import firm_memory as _fm
+            try:
+                _fm.inject_user_directive(text)
+            except Exception:
+                pass
+            self._input_line.clear()
+            self._event_box.setTitle("SUMMARIZER — Directive noted")
+            _append_html(
+                self._event_edit,
+                f'<span style="color:{_GREEN}; font-style:italic;">'
+                f'Directive noted — Manager picks it up at next cycle</span>'
+            )
+            return
+        if self._send_callback is not None:
             self._input_line.clear()
             self._send_callback(text)
 
     def set_input_enabled(self, enabled: bool) -> None:
         self._input_line.setEnabled(enabled)
         self._send_btn.setEnabled(enabled)
-        if not enabled:
+        if not enabled and not self._build_mode:
             self._input_line.setPlaceholderText("Processing… please wait")
+        elif not self._build_mode:
+            self._input_line.setPlaceholderText(
+                "Ask a question, describe a task, or say 'build it'…")
+
+    def set_build_mode(self, active: bool) -> None:
+        """Enable/disable BUILD mode for input bar directive injection."""
+        self._build_mode = active
+        self._input_line.setEnabled(True)
+        self._send_btn.setEnabled(True)
+        if active:
+            self._input_line.setPlaceholderText(
+                "Inject directive — Manager picks it up at next cycle")
         else:
             self._input_line.setPlaceholderText(
                 "Ask a question, describe a task, or say 'build it'…")
+
+    def set_workspace(self, path: str) -> None:
+        self._workspace = path
+
+    def show_git_alert(self, message: str) -> None:
+        """Show the git alert banner (non-blocking)."""
+        self._git_alert_label.setText(f"Git: {message}")
+        self._git_url_edit.clear()
+        self._git_banner.setVisible(True)
+
+    def hide_git_alert(self) -> None:
+        """Hide the git alert banner."""
+        self._git_banner.setVisible(False)
+
+    def _on_git_connect(self) -> None:
+        url = self._git_url_edit.text().strip()
+        if not url or not self._workspace:
+            self._git_alert_label.setText("Git: Please enter a valid URL.")
+            return
+        from core import git_manager as _gm
+        ok, msg = _gm.setup_remote(self._workspace, url)
+        if ok:
+            self.hide_git_alert()
+            _append_html(
+                self._event_edit,
+                f'<span style="color:{_GREEN}">Git connected: {_html.escape(msg)}</span>'
+            )
+        else:
+            self._git_alert_label.setText(f"Git error: {msg}")
 
     # ── Public update methods (called by FirmDisplay) ─────────────────────────
 
@@ -779,6 +867,19 @@ class StartupDialog(QDialog):
 
     # ── Dynamic scan updates ──────────────────────────────────────────────────
 
+    def clear_model_rows(self) -> None:
+        """Remove all model rows from the grid (called before a rescan)."""
+        if self._ctx_grid is None:
+            return
+        while self._ctx_grid.count():
+            item = self._ctx_grid.takeAt(0)
+            if item and item.widget():
+                item.widget().deleteLater()
+        self._ctx_spinboxes.clear()
+        self._ctx_checkboxes.clear()
+        self._ctx_labels.clear()
+        self._next_row = 0
+
     def add_model_row(self, name: str, ctx: int, description: str = "") -> None:
         """Add a model row to the context grid (idempotent — skips duplicates)."""
         if name in self._ctx_spinboxes or self._ctx_grid is None:
@@ -833,6 +934,7 @@ class StartupDialog(QDialog):
 
     def set_rescan_enabled(self, enabled: bool) -> None:
         self._rescan_btn.setEnabled(enabled)
+        self._start_btn.setEnabled(enabled)
 
     def set_scan_status(self, msg: str) -> None:
         """Update the status label (strips Rich markup, safe to call from async)."""
@@ -942,9 +1044,28 @@ class FirmDisplay:
         if self._window:
             self._window.set_input_enabled(enabled)
 
+    def set_build_mode(self, active: bool) -> None:
+        if self._window:
+            self._window.set_build_mode(active)
+
     def show_task_complete(self, message: str, is_error: bool = False) -> None:
         if self._window:
+            self._window.set_build_mode(False)
             self._window.show_task_complete(message, is_error=is_error)
+
+    def show_git_alert(self, message: str, workspace: str = "") -> None:
+        if self._window:
+            if workspace:
+                self._window.set_workspace(workspace)
+            self._window.show_git_alert(message)
+
+    def hide_git_alert(self) -> None:
+        if self._window:
+            self._window.hide_git_alert()
+
+    def set_workspace(self, path: str) -> None:
+        if self._window:
+            self._window.set_workspace(path)
 
     def _refresh(self) -> None:
         pass  # Qt redraws widgets automatically — no manual refresh

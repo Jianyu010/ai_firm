@@ -18,6 +18,9 @@ _survey: dict | None = None
 _role_models: dict[str, str] = {}
 _concurrency_info: dict = {}
 
+# The T1 (largest/strongest) model — used for Chief-level operations (grand plan)
+CHIEF_MODEL_NAME: str = ""
+
 # Patterns that indicate a vision-only / non-tool-capable model
 _VISION_PATTERNS = frozenset({"vision", "moondream", "llava", "bakllava"})
 
@@ -53,7 +56,7 @@ def init(survey: dict, disabled: set[str] | None = None) -> None:
     disabled : model names the user unchecked in the startup dialog —
                excluded from role assignment and the worker pool
     """
-    global _survey, _role_models, _concurrency_info
+    global _survey, _role_models, _concurrency_info, CHIEF_MODEL_NAME
     if disabled:
         filtered = {k: v for k, v in survey.get("models", {}).items() if k not in disabled}
         _survey = {**survey, "models": filtered}
@@ -62,6 +65,7 @@ def init(survey: dict, disabled: set[str] | None = None) -> None:
     if _survey.get("models"):
         _role_models = _assign_roles(_survey)
         _concurrency_info = _compute_concurrency(_survey)
+        CHIEF_MODEL_NAME = _role_models.get("manager", "")
 
 
 def _assign_roles(survey: dict) -> dict[str, str]:

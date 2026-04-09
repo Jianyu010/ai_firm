@@ -1,5 +1,6 @@
 import asyncio
 import os
+import signal
 import sys
 from pathlib import Path
 
@@ -136,11 +137,32 @@ _TOOLS = [
 ]
 
 
+# ── Meta-path redirect helper ─────────────────────────────────────────────────
+
+import re as _re
+
+def _redirect_meta_path(rel_path: str) -> str:
+    """Redirect bare filenames to appropriate meta/ subdirectories."""
+    # Only redirect paths with no directory component (bare filenames in workspace root)
+    if "/" in rel_path or "\\" in rel_path:
+        return rel_path
+    name = rel_path
+    if _re.match(r"(test_.+\.py|.+_test\.py)$", name):
+        return f"meta/tests/{name}"
+    if _re.match(r"(.+_results\.md|.+_report\.md|test_output.*\.md)$", name):
+        return f"meta/test_results/{name}"
+    if _re.match(r"(gate_report.*|phase_report.*|summary.*\.md)$", name):
+        return f"meta/reports/{name}"
+    if _re.match(r"(gate_feedback\.json|plan\.json|.+_state\.json|.+feedback.*\.json)$", name):
+        return f"meta/jsons/{name}"
+    return rel_path
+
+
 # ── Tool executor ─────────────────────────────────────────────────────────────
 
 async def _execute_tool(name: str, args: dict, workspace: Path, files_written: list[str]) -> str:
     if name == "write_file":
-        rel = args.get("path", "").lstrip("/")
+        rel = _redirect_meta_path(args.get("path", "").lstrip("/"))
         dest = (workspace / rel).resolve()
         # Safety: must stay inside workspace
         if not str(dest).startswith(str(workspace)):
@@ -174,11 +196,15 @@ async def _execute_tool(name: str, args: dict, workspace: Path, files_written: l
             stderr=asyncio.subprocess.PIPE,
             cwd=str(workspace),
             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            start_new_session=True,
         )
         try:
             stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         except asyncio.TimeoutError:
-            proc.kill()
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except ProcessLookupError:
+                proc.kill()
             await proc.communicate()
             return f"TIMEOUT after {timeout}s"
         out = stdout_b.decode().strip()
@@ -198,11 +224,15 @@ async def _execute_tool(name: str, args: dict, workspace: Path, files_written: l
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=str(workspace),
+            start_new_session=True,
         )
         try:
             stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         except asyncio.TimeoutError:
-            proc.kill()
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except ProcessLookupError:
+                proc.kill()
             await proc.communicate()
             return f"TIMEOUT after {timeout}s"
         out = stdout_b.decode().strip()

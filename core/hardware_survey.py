@@ -134,31 +134,17 @@ async def _generate_descriptions(
     models: dict[str, dict],
     log: Callable,
 ) -> None:
-    """Ask a moderate LLM to write a one-sentence description of each model.
+    """Ask each model to describe itself in a short paragraph.
 
-    Uses the second-largest tool-capable model as the "descriptor".  Skips
-    models that already have a description (preserved from cache).
+    Each model is loaded briefly, asked to self-describe, then unloaded.
+    Skips models that already have a description (preserved from cache).
     """
-    # Pick descriptor: second-largest tool-capable model
-    tool_capable = sorted(
-        [(n, info) for n, info in models.items() if _is_tool_capable(n)],
-        key=lambda x: x[1]["size_gb"],
-        reverse=True,
-    )
-    if not tool_capable:
-        return
-
-    descriptor = tool_capable[1][0] if len(tool_capable) > 1 else tool_capable[0][0]
-
     pending = [n for n in models if "description" not in models[n]]
     if not pending:
         log("[cyan]Survey[/cyan] all model descriptions already cached")
         return
 
-    log(
-        f"[cyan]Survey[/cyan] generating descriptions for {len(pending)} model(s) "
-        f"using [bold]{descriptor}[/bold]..."
-    )
+    log(f"[cyan]Survey[/cyan] generating self-descriptions for {len(pending)} model(s)…")
 
     for name in pending:
         info = models[name]
@@ -167,39 +153,32 @@ async def _generate_descriptions(
         quant = info.get("quantization", "")
 
         prompt = (
-            f"Write exactly one sentence (max 25 words) describing the AI model '{name}' "
-            f"(family: {family}, size: {param}, quantization: {quant}). "
-            f"State its primary strengths and best use cases. "
-            f"Reply with only the sentence — no preamble, no quotes."
+            "Describe yourself in one short paragraph (3-5 sentences). "
+            "Cover: what kind of model you are, your primary strengths, "
+            "the tasks you excel at, and any notable limitations or trade-offs. "
+            "Be specific and honest. Reply with only the paragraph — no preamble, no headers."
         )
         desc = ""
         try:
             resp = await client.chat(
-                model=descriptor,
+                model=name,
                 messages=[{"role": "user", "content": prompt}],
                 options={"num_ctx": 2048},
-                keep_alive=-1,
+                keep_alive=0,  # unload immediately after
             )
             desc = (resp.message.content or "").strip()
             if desc:
-                log(f"[cyan]Survey[/cyan] described {name}")
+                log(f"[cyan]Survey[/cyan] self-described {name}")
             else:
-                log(f"[yellow]Survey[/yellow] empty description for {name} — using fallback")
+                log(f"[yellow]Survey[/yellow] empty description from {name} — using fallback")
         except Exception as exc:
-            log(f"[yellow]Survey[/yellow] model description failed for {name} ({exc}) — using fallback")
+            log(f"[yellow]Survey[/yellow] self-description failed for {name} ({exc}) — using fallback")
 
-        # Fallback: derive a concise description from metadata when model call fails or returns empty
         if not desc:
             desc = _metadata_description(name, param, family, quant)
 
         models[name]["description"] = desc
 
-    # Unload descriptor to free RAM before the caller saves results
-    try:
-        await client.generate(model=descriptor, prompt=" ", keep_alive=0, stream=False)
-        await asyncio.sleep(1)
-    except Exception:
-        pass
 
 
 # ---------------------------------------------------------------------------
@@ -299,12 +278,31 @@ async def survey_models(
     except Exception:
         pass
 
+    # ── Pre-load cached descriptions so we skip re-asking ────────────────────
+    cached_descriptions: dict[str, str] = {}
+    try:
+        if SURVEY_PATH.exists():
+            old = json.loads(SURVEY_PATH.read_text())
+            for n, info in old.get("models", {}).items():
+                if "description" in info:
+                    cached_descriptions[n] = info["description"]
+    except Exception:
+        pass
+
+    _SELF_DESCRIBE_PROMPT = (
+        "Describe yourself in one short paragraph (3-5 sentences). "
+        "Cover: what kind of model you are, your primary strengths, "
+        "the tasks you excel at, and any notable limitations or trade-offs. "
+        "Be specific and honest. Reply with only the paragraph — no preamble, no headers."
+    )
+
     # ── Measure each model one-by-one ────────────────────────────────────────
     models: dict[str, dict] = {}
 
     for i, m in enumerate(model_list, 1):
         name = m.model
         ctx = ctx_map.get(name, 8192)
+        meta = model_meta.get(name, {})
         log(f"[cyan]Survey[/cyan] [{i}/{total}] loading {name} (ctx={ctx})...")
 
         try:
@@ -324,8 +322,6 @@ async def survey_models(
                 if running.model == name:
                     size_gb = round(running.size / (1024 ** 3), 2)
                     break
-
-            meta = model_meta.get(name, {})
 
             if size_gb is not None:
                 models[name] = {
@@ -350,35 +346,61 @@ async def survey_models(
                     f"(file-size estimate, ps read failed)"
                 )
 
+            # ── Self-description while model is still loaded ──────────────
+            if name in cached_descriptions:
+                models[name]["description"] = cached_descriptions[name]
+                log(f"[cyan]Survey[/cyan] {name} description from cache")
+            else:
+                try:
+                    resp = await client.chat(
+                        model=name,
+                        messages=[{"role": "user", "content": _SELF_DESCRIBE_PROMPT}],
+                        options={"num_ctx": 2048},
+                        keep_alive=-1,
+                    )
+                    desc = (resp.message.content or "").strip()
+                    if desc:
+                        models[name]["description"] = desc
+                        log(f"[cyan]Survey[/cyan] {name} self-described")
+                    else:
+                        raise ValueError("empty response")
+                except Exception as desc_exc:
+                    models[name]["description"] = _metadata_description(
+                        name,
+                        meta.get("parameter_size", ""),
+                        meta.get("family", ""),
+                        meta.get("quantization", ""),
+                    )
+                    log(f"[yellow]Survey[/yellow] {name} description fallback ({desc_exc})")
+
             if on_model_done:
                 on_model_done(name, models[name]["size_gb"], ctx)
 
             # Unload before measuring the next model
             try:
-                await client.generate(
-                    model=name, prompt=" ", keep_alive=0, stream=False,
-                )
+                await client.generate(model=name, prompt=" ", keep_alive=0, stream=False)
                 await asyncio.sleep(1)
             except Exception:
                 pass
 
         except Exception as exc:
             file_gb = round(m.size / (1024 ** 3), 2)
-            meta = model_meta.get(name, {})
             models[name] = {
                 "size_gb": file_gb,
                 "ctx": ctx,
                 "family": meta.get("family", ""),
                 "parameter_size": meta.get("parameter_size", ""),
                 "quantization": meta.get("quantization", ""),
+                "description": cached_descriptions.get(name) or _metadata_description(
+                    name,
+                    meta.get("parameter_size", ""),
+                    meta.get("family", ""),
+                    meta.get("quantization", ""),
+                ),
             }
             log(f"[red]Survey[/red] {name} failed ({exc}), using file-size estimate {file_gb:.2f} GB")
             if on_model_done:
                 on_model_done(name, models[name]["size_gb"], ctx)
-
-    # ── Carry forward cached descriptions; generate new ones ─────────────────
-    _restore_cached_descriptions(models)
-    await _generate_descriptions(client, models, log)
 
     # ── Persist ──────────────────────────────────────────────────────────────
     result = {

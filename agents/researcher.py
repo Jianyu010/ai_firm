@@ -3,10 +3,51 @@ Product Champion in research mode.
 Fetches competitor intelligence once before the main deliberation deepens.
 Uses fetch_url as its only tool — no file writes, no code execution.
 """
+import re
+import urllib.parse
 import httpx
 from core.ollama_client import chat_with_tools, load_prompt
+from core import firm_memory
+from core import knowledge as knowledge_mod
 from core.models import get_model
 _SYSTEM = load_prompt("researcher")
+
+
+async def _ddg_search(query: str, max_results: int = 5) -> str:
+    """
+    Pre-fetch DuckDuckGo HTML search results for *query* and return a
+    markdown block of titles + snippets so the model has concrete leads
+    to follow up with fetch_url, rather than having to construct the
+    search URL itself (which many models skip or do incorrectly).
+    """
+    encoded = urllib.parse.quote_plus(query)
+    url = f"https://html.duckduckgo.com/html/?q={encoded}"
+    try:
+        async with httpx.AsyncClient(
+            timeout=15,
+            follow_redirects=True,
+            headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"},
+        ) as client:
+            resp = await client.get(url)
+        html = resp.text
+
+        # Extract result links and snippets from DDG HTML
+        titles   = re.findall(r'class="result__a"[^>]*>([^<]+)</a>', html)
+        urls_raw = re.findall(r'class="result__url"[^>]*>\s*([^\s<]+)', html)
+        snippets = re.findall(r'class="result__snippet"[^>]*>([^<]+)</a>', html)
+
+        results = []
+        for i in range(min(max_results, len(titles))):
+            title   = titles[i].strip()
+            link    = urls_raw[i].strip() if i < len(urls_raw) else ""
+            snippet = snippets[i].strip() if i < len(snippets) else ""
+            results.append(f"- **{title}** ({link})\n  {snippet}")
+
+        if not results:
+            return "(DuckDuckGo search returned no parseable results — fetch pages directly.)"
+        return "## Pre-fetched Search Results\n\n" + "\n".join(results)
+    except Exception as e:
+        return f"(Search pre-fetch failed: {e} — use fetch_url to search manually.)"
 
 _FETCH_TOOL = [
     {
@@ -67,21 +108,49 @@ async def research(task: str, plan: str, scenarios: str = "") -> str:
     Returns a structured research report to enrich deliberation.
     Only call once per session (initial planning phase).
     """
+    # Pre-fetch DDG results so the model has concrete leads — models often skip
+    # the search step entirely when left to construct the URL themselves.
+    search_results = await _ddg_search(task[:120])
+
     context = f"## Task\n{task}\n\n## Current Plan\n{plan}\n\n"
     if scenarios:
         context += f"## Design Alternatives Under Consideration\n{scenarios}\n\n"
     context += (
-        "Go online and research similar products, competitors, and user pain points. "
-        "Use fetch_url to search and read relevant pages. "
+        f"{search_results}\n\n"
+        "The search results above were pre-fetched for you. "
+        "Use fetch_url to open the most relevant links from the list and read them in depth. "
         "Then produce your research report."
     )
+
+    _fetched_urls: list[str] = []
+
+    async def _tracked_fetch(name: str, args: dict) -> str:
+        if name == "fetch_url":
+            url = args.get("url", "")
+            if url:
+                _fetched_urls.append(url)
+        return await _fetch(name, args)
 
     result, _ = await chat_with_tools(
         get_model("researcher"),
         _SYSTEM,
         [{"role": "user", "content": context}],
         tools=_FETCH_TOOL,
-        tool_executor=_fetch,
+        tool_executor=_tracked_fetch,
         max_iterations=10,   # up to ~5 fetches + thinking
     )
+
+    # Workstream 6C: Store fetched summaries as facts in the KB
+    if _fetched_urls and result:
+        try:
+            tags = firm_memory._extract_tags(task)
+            knowledge_mod.kb().add_fact(
+                content=result[:400],
+                source=_fetched_urls[0],
+                tags=tags,
+                task=task,
+            )
+        except Exception:
+            pass
+
     return result

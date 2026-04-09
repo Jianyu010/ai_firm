@@ -91,6 +91,18 @@ def _make_initial_state(task: str, cwd: Path, ws_scan: dict) -> dict:
         "constitution":        "",
         "obstacle_retry_count": 0,
         "last_obstacle_type":  "",
+        # New fields (Workstreams 2 & 5)
+        "grand_plan":               "",
+        "git_status":               {"initialized": False, "remote": None, "branch": None},
+        "git_remote_pending":       False,
+        "phase_just_completed":     False,
+        "phase_outcome":            "",
+        "phase_failure_cause":      "",
+        "phase_failure_resolution": "",
+        "force_escalation":         False,
+        "phase_review_veto_count":  0,
+        "chamber_veto_feedback":    "",
+        "chamber_prior_veto_feedback": "",
     }
 
 
@@ -325,6 +337,10 @@ async def _startup_and_run() -> None:
         nonlocal survey_task
         if survey_task and not survey_task.done():
             survey_task.cancel()
+        # Clear stale rows and cached survey so removed models don't persist
+        dialog.clear_model_rows()
+        if SURVEY_PATH.exists():
+            SURVEY_PATH.unlink()
         # Use the spinbox values the user has set so context caps are honoured
         survey_task = asyncio.create_task(_run_dialog_scan(dialog.context_lengths))
 

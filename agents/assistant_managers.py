@@ -110,11 +110,17 @@ async def review_phase(
     worker_results: list[dict],
     verification_report: list[dict],
     on_review: callable = None,
+    veto_count: int = 0,
+    prior_veto_feedback: str = "",
 ) -> tuple[str, str]:
     """
     One-pass chamber quality review of a completed phase.
     Both agents run in parallel. Each outputs [PHASE_OK] or [PHASE_ISSUES: ...].
     Returns (product_verdict, tech_verdict) — full text from each agent.
+
+    veto_count: number of Gate 2 vetoes already recorded for this phase.
+    prior_veto_feedback: structured feedback from the previous veto cycle.
+    When veto_count >= 1, agents receive "confirm prior fixes" + "blocking-only" instructions.
     """
     # Build evidence summary
     results_text = "\n\n".join(
@@ -138,6 +144,18 @@ async def review_phase(
         f"If anything is missing, broken, or incomplete: "
         f"output `[PHASE_ISSUES: <specific problems>]` — be precise about what file or feature is wrong."
     )
+
+    # Progressive prompting: inject confirm-prior-fixes and blocking-only context on veto 2+
+    if veto_count >= 1 and prior_veto_feedback:
+        content += (
+            f"\n\n## Previous Veto Feedback (veto #{veto_count})\n{prior_veto_feedback}\n\n"
+            "**IMPORTANT — Confirm prior fixes first.** Before raising any new issues, explicitly "
+            "confirm whether each item from the previous veto has been resolved in the current "
+            "artifacts. State each prior item and whether it is RESOLVED or STILL PRESENT.\n\n"
+            "**Blocking-only mode.** Only flag issues that are strictly blocking — the milestone "
+            "cannot be considered met without fixing them. Do not flag improvements, optimizations, "
+            "style concerns, or non-blocking suggestions. If an issue is not blocking, do not veto."
+        )
     messages = [{"role": "user", "content": content}]
 
     product_text, tech_text = await asyncio.gather(

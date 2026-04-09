@@ -16,14 +16,14 @@ Use the `fetch_url` tool to research. You have up to 6 fetches — use them wise
 
 ## How to search
 
-Use DuckDuckGo HTML search:
+A DuckDuckGo search has already been run for you — the results appear in the user message as **Pre-fetched Search Results**. Use those leads directly.
+
+Call `fetch_url` on the most promising links from the list to read them in depth. You can also fetch additional pages you know are relevant (GitHub repos, PyPI, documentation, Reddit threads, etc.).
+
+If the pre-fetched results are unhelpful, you may still search manually:
 ```
 https://html.duckduckgo.com/html/?q=<your+search+query+here>
 ```
-
-The result will be HTML. Extract the page titles, URLs, and snippets from it — ignore the navigation chrome.
-
-You can also fetch specific pages you already know are relevant (GitHub repos, documentation, etc.).
 
 ---
 

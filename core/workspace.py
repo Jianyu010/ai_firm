@@ -30,6 +30,13 @@ _PROJECT_SIGNALS = {
 }
 
 
+def initialize_workspace_dirs(workspace: str) -> None:
+    """Create meta/ subdirectories inside the workspace if they don't exist."""
+    base = Path(workspace) / "meta"
+    for subdir in ("tests", "test_results", "reports", "jsons"):
+        (base / subdir).mkdir(parents=True, exist_ok=True)
+
+
 def check_safety(cwd: Path) -> tuple[bool, str]:
     """
     Returns (is_safe, reason_if_not).
@@ -200,6 +207,16 @@ def scan(workspace: Path) -> dict:
 
     tech_stack = _detect_tech_stack(sources)
 
+    # Append meta/ section — gives Manager visibility into test outputs and reports
+    meta_files: list[str] = []
+    meta_root = workspace / "meta"
+    if meta_root.exists():
+        for p in sorted(meta_root.rglob("*")):
+            if p.is_file():
+                meta_files.append(str(p.relative_to(workspace)))
+            if len(meta_files) >= 20:
+                break
+
     return {
         "has_existing_files": has_files,
         "file_count": len([f for f in files if "…" not in f]),
@@ -208,4 +225,5 @@ def scan(workspace: Path) -> dict:
         "entry_points": entry_points,
         "tech_stack": tech_stack,
         "file_contents": file_contents,   # rel_path → content excerpt
+        "meta_files": meta_files,
     }

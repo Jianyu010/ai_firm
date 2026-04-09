@@ -17,9 +17,20 @@ from agents import router as router_agent
 from agents import consult as consult_agent
 from core import logger as disk_log
 from core import firm_memory
+try:
+    from core import git_manager
+except Exception:
+    git_manager = None  # type: ignore
+
+try:
+    from core import knowledge as knowledge_mod
+except Exception:
+    knowledge_mod = None  # type: ignore
 from core.display import ui
 from core.models import compute_allowed_models, get_tool_capable, get_model
+from core import models as _models_mod
 from core.ollama_client import chat, load_prompt, list_installed_models
+from core.workspace import initialize_workspace_dirs
 
 
 # ---------------------------------------------------------------------------
@@ -58,6 +69,21 @@ class FirmState(TypedDict):
     briefing_package: dict     # produced by strong model at end of planning
     summon_budget: int         # how many strong-model summons remain
     summons_used: int          # total summons consumed this task
+    # ── Grand Plan & Memory ────────────────────────────────────────────────
+    grand_plan: str            # content of grand_plan.md; empty if not yet written
+    # ── Git ───────────────────────────────────────────────────────────────
+    git_status: dict           # keys: initialized, remote, branch
+    git_remote_pending: bool   # True when user alerted but no URL yet provided
+    # ── Phase lifecycle ───────────────────────────────────────────────────
+    phase_just_completed: bool # set by advance_phase_node; cleared by phase_summarize_node
+    phase_outcome: str         # "SUCCESS" or "FAILURE"
+    phase_failure_cause: str   # populated by gate_node when outcome is FAILED
+    phase_failure_resolution: str  # populated by Manager after a phase recovery
+    force_escalation: bool     # set by deadloop detection
+    # ── Gate 2 (phase_review) veto budget ────────────────────────────────────
+    phase_review_veto_count: int      # Gate 2 vetoes on the current phase; reset in advance_phase_node
+    chamber_veto_feedback: str        # structured reasoning from latest Gate 2 veto
+    chamber_prior_veto_feedback: str  # previous veto's feedback; injected into chamber prompts on veto 2+
 
 
 # ---------------------------------------------------------------------------
@@ -72,6 +98,9 @@ async def router_node(state: FirmState) -> dict:
     ui.log_event("[bold cyan]Router[/bold cyan] classifying task...")
     tier = await router_agent.classify(state["task"], state.get("workspace_scan", {}))
     ui.log_event(f"[cyan]Router[/cyan] → {tier}")
+
+    if tier == "BUILD":
+        ui.set_build_mode(True)
 
     if tier == "DIRECT":
         answer = await chat(
@@ -140,9 +169,29 @@ async def manager_plan_node(state: FirmState) -> dict:
         recent = firm_memory.read_firm_memory(n=10)
         if recent:
             firm_context = f"\n## Prior Run Learnings (firm memory)\n{recent}\n"
+        history = firm_memory.read_history_trend(20)
+        if history:
+            firm_context += f"\n## History Trend (last 20 events)\n{history}\n"
+        if knowledge_mod is not None:
+            kb_context = knowledge_mod.kb().format_for_prompt(
+                state["task"],
+                firm_memory._extract_tags(state["task"]),
+                max_tokens=800,
+            )
+            if kb_context:
+                firm_context += f"\n{kb_context}\n"
+
+    # Inject grand plan for non-chief models
+    grand_plan = state.get("grand_plan", "")
+    if grand_plan and rev == 0:
+        firm_context += f"\n## Grand Plan (read-only)\n{grand_plan}\n"
 
     if rev > 0:
-        plan = await manager.replan(state["task"], state.get("gate_feedback", ""))
+        plan = await manager.replan(
+            state["task"],
+            state.get("gate_feedback", ""),
+            chamber_feedback=state.get("chamber_veto_feedback", ""),
+        )
     else:
         plan = await manager.plan(state["task"], state.get("workspace_scan"), firm_context=firm_context)
 
@@ -167,6 +216,11 @@ async def manager_plan_node(state: FirmState) -> dict:
     if rev == 0:
         import uuid
         session_id = uuid.uuid4().hex[:8].upper()
+
+        # Workstream 1: Initialize workspace directories
+        initialize_workspace_dirs(state["workspace"])
+        ui.log_event("[cyan]Workspace[/cyan] meta/ directories created")
+
         constitution = firm_memory.write_constitution(session_id, state["task"], plan)
         ui.log_event("[cyan]Memory[/cyan] task constitution written")
 
@@ -179,6 +233,39 @@ async def manager_plan_node(state: FirmState) -> dict:
         )
         ui.log_event("[cyan]Memory[/cyan] task_memory.md initialised")
         updates["constitution"] = constitution
+
+        # Workstream 2B: Write grand plan if chief model is active
+        _chief = _models_mod.CHIEF_MODEL_NAME
+        if _chief and get_model("manager") == _chief:
+            import re as _re
+            phases_lines = _re.findall(r"#{1,3} Phase \d+[^\n]*", plan)
+            phases_overview = "\n".join(phases_lines) or "(see plan)"
+            firm_memory.write_grand_plan(
+                session_id=session_id,
+                task=state["task"],
+                phases_overview=phases_overview,
+                risks="(to be identified during execution)",
+                done_criteria="All phases complete and verified",
+                model_name=_chief,
+            )
+            updates["grand_plan"] = firm_memory.read_grand_plan()
+            ui.log_event("[cyan]Memory[/cyan] grand_plan.md written")
+        else:
+            gp = firm_memory.read_grand_plan()
+            if gp:
+                updates["grand_plan"] = gp
+
+        # Workstream 5B: Git check
+        if git_manager is not None:
+            gs = git_manager.check_status(state["workspace"])
+            updates["git_status"] = gs
+            if not gs.get("initialized") or not gs.get("remote"):
+                updates["git_remote_pending"] = True
+                ui.show_git_alert(
+                    "No git remote configured. Connect a GitHub repo to enable automatic commits.",
+                    state["workspace"],
+                )
+                ui.log_event("[yellow]Git[/yellow] no remote — alert shown (non-blocking)")
 
     return updates
 
@@ -616,6 +703,9 @@ async def workers_node(state: FirmState) -> dict:
     normal one-shot execution. The checker is removed from its normal DAG level
     and the loop fires immediately after the coder completes.
     """
+    # Workstream 4A: Enable BUILD directive mode in GUI
+    ui.set_build_mode(True)
+
     roles = state["roles"]
     # Attach gate feedback directly to each role so workers receive it in their
     # system prompt, bypassing any summarization that might strip specifics.
@@ -1251,11 +1341,23 @@ async def phase_review_node(state: FirmState) -> dict:
     """
     Chamber quality gate: both agents review actual artifacts before phase advance
     or final approval. If either flags issues, rework is triggered.
+
+    Gate 2 veto budget:
+      - veto_count < 2 → rework (recruiter_spawn)
+      - veto_count >= 2, unanimous → force_escalation (GATE2_DEADLOOP) + rework
+      - veto_count >= 2, split → auto-approve with warning
     """
     phase = state.get("current_phase", 1)
     gate = state.get("gate_decision", "")
     label = "final" if gate == "APPROVED" else f"Phase {phase}"
-    ui.log_event(f"[bold blue]Chamber review[/bold blue] — checking {label} artifacts...")
+    veto_count = state.get("phase_review_veto_count", 0)
+    # 2A — carry forward prior veto feedback before overwriting
+    prior_veto_feedback = state.get("chamber_veto_feedback", "")
+
+    ui.log_event(
+        f"[bold blue]Chamber review[/bold blue] — checking {label} artifacts"
+        + (f" (veto #{veto_count})" if veto_count > 0 else "") + "..."
+    )
 
     async def on_review(speaker: str, text: str) -> None:
         lines = [l for l in text.strip().splitlines() if l.strip()]
@@ -1270,6 +1372,8 @@ async def phase_review_node(state: FirmState) -> dict:
         state.get("phase_worker_results", []),
         state.get("verification_report", []),
         on_review=on_review,
+        veto_count=veto_count,
+        prior_veto_feedback=prior_veto_feedback,
     )
 
     product_ok = "[PHASE_OK]" in product_v
@@ -1277,26 +1381,106 @@ async def phase_review_node(state: FirmState) -> dict:
 
     if product_ok and tech_ok:
         ui.log_event("[blue]Chamber review[/blue] → both agents satisfied — proceeding")
-        return {"events": [f"Chamber review: PHASE_OK ({label})"]}
+        return {
+            "chamber_prior_veto_feedback": prior_veto_feedback,
+            "events": [f"Chamber review: PHASE_OK ({label})"],
+        }
 
-    issues = []
-    if not product_ok:
-        issues.append(product_v[:300])
-    if not tech_ok:
-        issues.append(tech_v[:300])
-    combined = " | ".join(issues)
-    ui.log_event(f"[blue]Chamber review[/blue] → issues found — rework needed")
-    return {
-        "gate_feedback": combined,
-        "events": [f"Chamber review: PHASE_ISSUES ({label}) — {combined[:80]}"],
+    # ── Veto path ────────────────────────────────────────────────────────────
+    product_veto = not product_ok
+    tech_veto    = not tech_ok
+    unanimous    = product_veto and tech_veto
+
+    # 2B — build structured veto feedback
+    veto_parts = []
+    if product_veto:
+        veto_parts.append(f"[Product Champion veto — blocking]\n{product_v[:400]}")
+    if tech_veto:
+        veto_parts.append(f"[Tech Specialist veto — blocking]\n{tech_v[:400]}")
+    new_veto_feedback = "\n\n".join(veto_parts)
+
+    # 2C — increment veto count
+    new_veto_count = veto_count + 1
+
+    ui.log_event(
+        f"[blue]Chamber review[/blue] → {'unanimous' if unanimous else 'split'} veto "
+        f"(#{new_veto_count}) — rework needed"
+    )
+
+    updates: dict = {
+        "chamber_prior_veto_feedback": prior_veto_feedback,  # 2A
+        "chamber_veto_feedback":       new_veto_feedback,    # 2B
+        "phase_review_veto_count":     new_veto_count,       # 2C
+        "gate_feedback":               new_veto_feedback,
     }
+
+    # 2D — transparency: mark Gate 1 PHASE_COMPLETE as overridden
+    if gate == "PHASE_COMPLETE":
+        updates["gate_decision"] = "PHASE_COMPLETE_VETOED"
+        updates["events"] = [
+            f"Gate 2 override: chamber vetoed after Gate 1 PHASE_COMPLETE (veto #{new_veto_count})"
+        ]
+    else:
+        updates["events"] = [
+            f"Chamber review: {'unanimous' if unanimous else 'split'} veto #{new_veto_count} ({label})"
+        ]
+
+    # ── Veto budget enforcement (Change 4) ───────────────────────────────────
+    if new_veto_count >= 2:
+        if unanimous:
+            # Escalate to super-manager on next manager revision
+            updates["force_escalation"] = True
+            updates["events"] = (updates.get("events", []) +
+                                 [f"GATE2_DEADLOOP: unanimous veto #{new_veto_count} — escalation flagged"])
+            ui.log_event("[bold red]Gate 2[/bold red] DEADLOOP — force escalation set")
+        else:
+            # Split veto after budget exhausted → auto-approve
+            ui.log_event(
+                f"[blue]Chamber review[/blue] → split veto #{new_veto_count} after budget — auto-approving"
+            )
+            # Write warning to task_memory.md Phase History
+            try:
+                tm_path = Path(state["workspace"]) / ".aifirm" / "task_memory.md"
+                if tm_path.exists():
+                    warning = (
+                        f"\n> **[WARNING]** Gate 2 split-veto auto-approved at Phase {phase}, "
+                        f"veto #{new_veto_count}. "
+                        f"Product Champion: {'veto' if product_veto else 'OK'}, "
+                        f"Tech Specialist: {'veto' if tech_veto else 'OK'}. "
+                        f"One dissenter after veto budget exhausted — treated as noise.\n"
+                    )
+                    content = tm_path.read_text()
+                    header = "## Phase History"
+                    if header in content:
+                        idx = content.index(header) + len(header)
+                        nl = content.index("\n", idx)
+                        content = content[:nl + 1] + warning + content[nl + 1:]
+                    else:
+                        content += f"\n{header}\n{warning}"
+                    tm_path.write_text(content)
+            except Exception as exc:
+                ui.log_event(f"[dim]Gate 2[/dim] could not write split-veto warning: {exc}")
+
+            updates["gate_decision"] = "CHAMBER_SPLIT_AUTOAPPROVED"
+            updates["events"] = (updates.get("events", []) + [
+                f"Chamber review: split veto #{new_veto_count} auto-approved ({label})"
+            ])
+
+    return updates
 
 
 def route_phase_review(state: FirmState) -> str:
+    gate = state.get("gate_decision", "")
     last = (state.get("events") or [""])[-1]
-    if "PHASE_OK" in last:
-        return "cleanup"   # always clean up before advancing or finishing
-    return "recruiter_spawn"   # issues → rework current phase
+
+    # Both agents approved, or split-veto auto-approved after budget exhausted
+    if "PHASE_OK" in last or gate == "CHAMBER_SPLIT_AUTOAPPROVED":
+        return "cleanup"
+
+    # All veto paths → recruiter_spawn for rework
+    # (force_escalation=True is already set for unanimous budget-exhausted vetoes;
+    #  the super-manager will be invoked at the start of the next Manager revision call)
+    return "recruiter_spawn"
 
 
 def route_after_cleanup(state: FirmState) -> str:
@@ -1468,6 +1652,56 @@ async def summarize_node(state: FirmState) -> dict:
                 "failure", task, phase_str, what, recovery, " ".join(f"#{t}" for t in tags)
             )
 
+        # Write failure report on FAILURE outcome
+        if outcome == "FAILURE":
+            try:
+                _write_failure_report(state)
+                ui.log_event("[blue]Memory[/blue] failure report written to meta/reports/")
+            except Exception as exc:
+                ui.log_event(f"[dim]Failure report error (non-fatal):[/dim] {exc}")
+
+        # Knowledge base harvest — parse phase history and add patterns
+        if knowledge_mod is not None:
+            try:
+                phase_history_text = firm_memory.read_task_memory()
+                import re as _re
+                for pm in _re.finditer(
+                    r"### Phase \d+: ([^\n]+) — (SUCCESS|FAILURE)[^\n]*\n(.*?)(?=\n### Phase|\Z)",
+                    phase_history_text, _re.DOTALL
+                ):
+                    p_name, p_outcome, p_body = pm.group(1), pm.group(2), pm.group(3)
+                    cause_m = _re.search(r"\*\*Root cause:\*\* (.+)", p_body)
+                    res_m = _re.search(r"\*\*Resolution:\*\* (.+)", p_body)
+                    gp_m = _re.search(r"\*\*Good practice:\*\* (.+)", p_body)
+                    if p_outcome == "FAILURE" and cause_m and res_m:
+                        knowledge_mod.kb().add_pattern(
+                            content=f"Root cause: {cause_m.group(1)}. Resolution: {res_m.group(1)}",
+                            pattern_type="FAILURE_RECOVERY",
+                            tags=firm_memory._extract_tags(task),
+                            outcome="FAILURE",
+                        )
+                    elif p_outcome == "SUCCESS" and gp_m:
+                        knowledge_mod.kb().add_pattern(
+                            content=f"Phase '{p_name}': {gp_m.group(1)}",
+                            pattern_type="CODING",
+                            tags=firm_memory._extract_tags(task),
+                            outcome="SUCCESS",
+                        )
+            except Exception as exc:
+                ui.log_event(f"[dim]KB harvest error (non-fatal):[/dim] {exc}")
+
+        # Append to global history trend — task complete
+        try:
+            firm_memory.append_history_trend(
+                task=task,
+                phase="all",
+                event_type="TASK_COMPLETE" if outcome == "SUCCESS" else "TASK_FAILED",
+                description=f"{phase_count} phases, {rejector_loops} rejector loops",
+                resolution="",
+            )
+        except Exception as exc:
+            pass
+
         # Archive task_memory
         firm_memory.archive_task_memory(task)
         ui.log_event("[blue]Memory[/blue] firm memory updated and task_memory archived")
@@ -1475,12 +1709,174 @@ async def summarize_node(state: FirmState) -> dict:
     except Exception as exc:
         ui.log_event(f"[dim]Memory harvest error (non-fatal):[/dim] {exc}")
 
+    # Workstream 5E: Final git commit
+    if git_manager is not None:
+        try:
+            success = state.get("gate_decision", "") != "FAILED"
+            task_slug = firm_memory._task_slug(state.get("task", "task"))
+            git_manager.commit_task_end(state["workspace"], task_slug, success)
+        except Exception as exc:
+            ui.log_event(f"[dim]Git final commit skipped:[/dim] {exc}")
+
     return {"events": ["Run complete"]}
 
 
 # ---------------------------------------------------------------------------
 # Routing
 # ---------------------------------------------------------------------------
+
+def _extract_phase_name(plan: str, phase_num: int) -> str:
+    """Extract phase name from plan string using regex."""
+    import re as _re
+    match = _re.search(rf"#{1,3} Phase {phase_num}:?\s*([^\n]+)", plan)
+    if match:
+        return match.group(1).strip()
+    return f"Phase {phase_num}"
+
+
+async def phase_summarize_node(state: FirmState) -> dict:
+    """Zero-LLM node — harvests phase data and writes to memory. No model call."""
+    phase = state.get("current_phase", 1)
+    outcome = state.get("phase_outcome", "SUCCESS")
+    failure_cause = state.get("phase_failure_cause", "")
+    failure_resolution = state.get("phase_failure_resolution", "")
+    revision_count = state.get("revision_count", 0)
+    gate_decision = state.get("gate_decision", "")
+    task = state.get("task", "unknown")
+
+    plan = state.get("plan", "")
+    phase_name = _extract_phase_name(plan, phase)
+
+    # Derive what_was_done from phase_worker_results titles
+    worker_titles = [r.get("title", r.get("role_id", "worker")) for r in state.get("phase_worker_results", [])[:3]]
+    what_was_done = "; ".join(worker_titles) if worker_titles else "(no workers)"
+
+    # Derive good_practice string
+    if outcome == "SUCCESS":
+        if revision_count == 0:
+            good_practice = "Phase passed gate on first attempt"
+        else:
+            good_practice = f"Recovered after {revision_count} gate revision(s)"
+    else:
+        good_practice = ""
+
+    # Write to phase history in task_memory
+    try:
+        firm_memory.append_phase_history(
+            phase_num=phase,
+            phase_name=phase_name,
+            outcome=outcome,
+            what_was_done=what_was_done,
+            gate_verdict=gate_decision,
+            failure_cause=failure_cause,
+            resolution=failure_resolution,
+            good_practice=good_practice,
+        )
+    except Exception as exc:
+        ui.log_event(f"[dim]phase_summarize: history error (non-fatal):[/dim] {exc}")
+
+    # Write to global history trend
+    try:
+        event_type = "PHASE_SUCCESS" if outcome == "SUCCESS" else "PHASE_FAILURE"
+        firm_memory.append_history_trend(
+            task=task,
+            phase=str(phase),
+            event_type=event_type,
+            description=good_practice or failure_cause,
+            resolution=failure_resolution,
+        )
+    except Exception as exc:
+        ui.log_event(f"[dim]phase_summarize: trend error (non-fatal):[/dim] {exc}")
+
+    # Check for deadloop on failure
+    force_esc = False
+    if outcome == "FAILURE":
+        try:
+            firm_memory.append_failure_log(phase, failure_cause, state.get("gate_feedback", ""))
+            if firm_memory.check_deadloop(task, str(phase), "PHASE_FAILURE", threshold=3):
+                firm_memory.append_history_trend(
+                    task=task, phase=str(phase), event_type="DEADLOOP_DETECTED",
+                    description=f"3+ consecutive failures on phase {phase}",
+                    resolution="Escalation triggered",
+                )
+                force_esc = True
+                ui.log_event(f"[bold red]Deadloop detected[/bold red] — phase {phase} failed 3+ times")
+        except Exception as exc:
+            ui.log_event(f"[dim]phase_summarize: deadloop check error (non-fatal):[/dim] {exc}")
+
+    # Light entry in firm memory (with phase tag)
+    try:
+        learning = failure_cause if outcome == "FAILURE" else good_practice
+        firm_memory.append_firm_memory(
+            task_title=f"{task[:50]} [Phase {phase}]",
+            outcome=outcome,
+            phase_count=1,
+            rejector_loop_count=0,
+            learnings=[learning] if learning else [],
+            tags=firm_memory._extract_tags(task),
+        )
+    except Exception as exc:
+        ui.log_event(f"[dim]phase_summarize: firm_memory error (non-fatal):[/dim] {exc}")
+
+    updates: dict = {
+        "phase_just_completed": False,
+        "events": [f"Phase {phase} summarized ({outcome})"],
+    }
+    if force_esc:
+        updates["force_escalation"] = True
+    return updates
+
+
+def _write_failure_report(state: FirmState) -> None:
+    """Write FAILURE_REPORT_<timestamp>.md to meta/reports/."""
+    import re as _re
+    from datetime import datetime as _dt
+    timestamp = _dt.now().strftime("%Y%m%d_%H%M%S")
+    workspace = Path(state.get("workspace", "."))
+    report_dir = workspace / "meta" / "reports"
+    report_dir.mkdir(parents=True, exist_ok=True)
+
+    phase = state.get("current_phase", 1)
+    task = state.get("task", "unknown")
+    failure_cause = state.get("phase_failure_cause", state.get("last_obstacle_type", "unknown"))
+    revision_count = state.get("revision_count", 0)
+    gate_feedback = state.get("gate_feedback", "")[:1200]
+
+    # Extract phase history from task_memory
+    task_mem = firm_memory.read_task_memory()
+    phase_history = ""
+    m = _re.search(r"## Phase History(.*?)(?=\n##|\Z)", task_mem, _re.DOTALL)
+    if m:
+        phase_history = m.group(1).strip()
+
+    content = (
+        f"# FAILURE REPORT\n\n"
+        f"**Task:** {task}\n"
+        f"**Phase that failed:** {phase}\n"
+        f"**Timestamp:** {timestamp}\n\n"
+        "## What Was Attempted\n"
+        f"{phase_history or '(no phase history recorded)'}\n\n"
+        "## Final Failure\n"
+        f"- Phase: {phase}\n"
+        f"- Root cause: {failure_cause}\n"
+        f"- Gate revisions attempted: {revision_count}\n\n"
+        "**Last gate feedback:**\n"
+        f"```\n{gate_feedback}\n```\n\n"
+        "## Suggested Next Steps\n"
+        "Restart the task and address the root cause identified above before proceeding.\n"
+    )
+    report_path = report_dir / f"FAILURE_REPORT_{timestamp}.md"
+    report_path.write_text(content)
+
+    try:
+        firm_memory.append_failure_log(phase, failure_cause, gate_feedback)
+        firm_memory.append_history_trend(
+            task=task, phase=str(phase), event_type="TASK_FAILED",
+            description=failure_cause, resolution="See FAILURE_REPORT",
+        )
+    except Exception:
+        pass
+
 
 async def advance_phase_node(state: FirmState) -> dict:
     """Move to the next phase (workers already closed themselves on finish)."""
@@ -1495,13 +1891,34 @@ async def advance_phase_node(state: FirmState) -> dict:
             gate_fb_path.unlink()
     except Exception:
         pass
+    # Workstream 5D: Git commit for completed phase
+    if git_manager is not None:
+        try:
+            phase_name = _extract_phase_name(state.get("plan", ""), phase)
+            task_slug = firm_memory._task_slug(state.get("task", "phase"))
+            ok, msg = git_manager.commit_phase(
+                workspace=state["workspace"],
+                phase_num=phase,
+                phase_name=phase_name,
+                summary=f"Phase {phase} complete",
+                task_slug=task_slug,
+            )
+            ui.log_event(f"[dim]Git[/dim] {msg}")
+        except Exception as exc:
+            ui.log_event(f"[dim]Git commit skipped:[/dim] {exc}")
+
     return {
         "current_phase": next_phase,
+        "phase_just_completed": True,
+        "phase_outcome": "SUCCESS",
         "roles": [],                   # fire all workers from the completed phase
         "revision_count": 0,          # reset revision budget for new phase
         "obstacle_retry_count": 0,    # reset obstacle budget for new phase
         "last_obstacle_type": "",
         "verification_report": [],
+        "phase_review_veto_count": 0,      # reset Gate 2 veto budget for new phase
+        "chamber_veto_feedback": "",       # clear veto feedback slate
+        "chamber_prior_veto_feedback": "", # clear prior veto feedback
         "events": [f"Phase {phase} complete, advancing to phase {next_phase}"],
     }
 
@@ -1864,6 +2281,7 @@ def build_graph():
     g.add_node("phase_review",          phase_review_node)
     g.add_node("cleanup",               cleanup_node)
     g.add_node("advance_phase",         advance_phase_node)
+    g.add_node("phase_summarize",       phase_summarize_node)
     g.add_node("drift_detector",        drift_detector_node)
     g.add_node("manager_refocus",       manager_refocus_node)
     g.add_node("phase_pivot",           phase_pivot_node)
@@ -1933,8 +2351,9 @@ def build_graph():
         "readme":        "readme",
     })
 
-    # Phase transition: advance → drift_detector → [phase_pivot | manager_refocus]
-    g.add_edge("advance_phase", "drift_detector")
+    # Phase transition: advance → phase_summarize → drift_detector → [phase_pivot | manager_refocus]
+    g.add_edge("advance_phase",   "phase_summarize")
+    g.add_edge("phase_summarize", "drift_detector")
     g.add_conditional_edges("drift_detector", route_drift_detector, {
         "phase_pivot":    "phase_pivot",
         "manager_refocus": "manager_refocus",

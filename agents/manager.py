@@ -39,6 +39,11 @@ async def plan(task: str, workspace_scan: dict | None = None, firm_context: str 
     """Given a user task, produce a structured plan."""
     blackboard = read_blackboard()
 
+    # Workstream 4C: Inject pending user directives
+    pending = firm_memory.load_pending_directives()
+    if pending:
+        firm_context = f"{pending}\n\n---\n\n{firm_context}"
+
     workspace_section = ""
     if workspace_scan:
         if workspace_scan["has_existing_files"]:
@@ -75,7 +80,9 @@ async def plan(task: str, workspace_scan: dict | None = None, firm_context: str 
             ),
         }
     ]
-    return await chat(get_model("manager"), _with_constitution(_SYSTEM), messages)
+    result = await chat(get_model("manager"), _with_constitution(_SYSTEM), messages)
+    firm_memory.mark_directives_processed()
+    return result
 
 
 async def refine(task: str, plan: str, deliberation: str, exploration_report: str = "") -> str:
@@ -159,27 +166,49 @@ async def produce_briefing_package(task: str, plan: str) -> dict:
 # Execution phase — runs on the moderate model (tier 2)
 # ---------------------------------------------------------------------------
 
-async def replan(task: str, revision_feedback: str) -> str:
-    """Re-plan after a NEEDS_REVISION gate decision. Runs on the execution model."""
+async def replan(task: str, revision_feedback: str, chamber_feedback: str = "") -> str:
+    """Re-plan after a NEEDS_REVISION gate decision. Runs on the execution model.
+
+    chamber_feedback: structured Gate 2 chamber veto reasoning; when non-empty,
+    appended as a separate section so the Manager explicitly addresses both Gate 1
+    and Gate 2 concerns in the revision delta.
+    """
     blackboard = read_blackboard()
+
+    # Workstream 4C: Inject pending user directives
+    pending = firm_memory.load_pending_directives()
+    pending_section = f"{pending}\n\n---\n\n" if pending else ""
+
+    chamber_section = (
+        f"## Gate 2 Chamber Objections\n{chamber_feedback}\n\n"
+        if chamber_feedback else ""
+    )
+
     messages = [
         {
             "role": "user",
             "content": (
+                f"{pending_section}"
                 f"## Current Blackboard\n{blackboard}\n\n"
                 f"## Original Task\n{task}\n\n"
                 f"## Gate Revision Feedback\n{revision_feedback}\n\n"
-                "Produce a revised plan that addresses every specific issue in the Gate feedback.\n\n"
+                f"{chamber_section}"
+                "Produce a revised plan that addresses every specific issue in the Gate feedback"
+                + (" and the Gate 2 Chamber Objections" if chamber_feedback else "")
+                + ".\n\n"
                 "IMPORTANT: Your plan MUST contain a section exactly like this:\n\n"
                 "## REVISION DELTA — DO NOT SUMMARIZE\n"
                 "List each specific issue from the Gate feedback as a numbered item. "
-                "For each item, name the file and the exact fix required. "
+                + ("Also list each Gate 2 chamber objection and how it is addressed. " if chamber_feedback else "")
+                + "For each item, name the file and the exact fix required. "
                 "Workers will receive this section verbatim — be precise.\n\n"
                 "Then include the full plan structure below the REVISION DELTA section."
             ),
         }
     ]
-    return await chat(get_model("manager_execution"), _execution_system(_SYSTEM), messages)
+    result = await chat(get_model("manager_execution"), _execution_system(_SYSTEM), messages)
+    firm_memory.mark_directives_processed()
+    return result
 
 
 _README_SYSTEM = """You are a senior technical writer and project manager. Write thorough, user-friendly README files in Markdown.
@@ -314,7 +343,14 @@ async def review(
             ),
         }
     ]
-    return await chat(get_model("manager_execution"), _execution_system(_SYSTEM), messages)
+    # Workstream 4C: Inject pending user directives into review
+    pending = firm_memory.load_pending_directives()
+    if pending:
+        messages[0]["content"] = f"{pending}\n\n---\n\n" + messages[0]["content"]
+
+    result = await chat(get_model("manager_execution"), _execution_system(_SYSTEM), messages)
+    firm_memory.mark_directives_processed()
+    return result
 
 
 # ---------------------------------------------------------------------------

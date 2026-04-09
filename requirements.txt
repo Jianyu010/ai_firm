@@ -16,3 +16,7 @@ rich>=13.0
 
 # Utilities
 typing_extensions>=4.9.0
+
+# Knowledge base (Obsidian + ChromaDB)
+chromadb>=0.4.0
+sentence-transformers>=2.2.0

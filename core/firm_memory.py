@@ -27,15 +27,19 @@ _FIRM_HOME: Path = Path.home() / ".aifirm"
 # In-memory cache of the current run's constitution
 _constitution: str = ""
 
+# Buffer for directives received before task_memory.md is ready
+_directive_buffer: list[str] = []
+
 
 # ---------------------------------------------------------------------------
 # Init
 # ---------------------------------------------------------------------------
 
 def init(workspace: Path) -> None:
-    global _WORKSPACE, _constitution
+    global _WORKSPACE, _constitution, _directive_buffer
     _WORKSPACE = workspace
     _constitution = ""
+    _directive_buffer = []
     # Task-level directory (per-project)
     _dir().mkdir(parents=True, exist_ok=True)
     _archive_dir().mkdir(parents=True, exist_ok=True)
@@ -102,6 +106,14 @@ def _firm_defaults() -> list[tuple[Path, str]]:
                 "# Failure Board\n\n"
                 "| Date | Task | Phase | What Failed | Recovery | Tags |\n"
                 "|------|------|-------|-------------|----------|------|\n"
+            ),
+        ),
+        (
+            d / "history_trend.md",
+            (
+                "# History Trend\n\n"
+                "| Timestamp | Task | Phase | Event Type | Description | Resolution |\n"
+                "|-----------|------|-------|------------|-------------|------------|\n"
             ),
         ),
     ]
@@ -178,14 +190,136 @@ def write_task_memory(goal: str, phase: int, total_phases: int, constraints: str
         "## Task Snapshot\n"
         f"Goal: {goal}\n"
         f"Status: Phase {phase} / {total_phases} | Started: {timestamp}\n\n"
+        "## Live User Directives\n"
+        "*User thoughts injected during execution. Manager reads at each trigger.*\n\n"
         "## Key Decisions Made\n"
         "(empty at start — Manager appends during run)\n\n"
+        "## Phase History\n"
+        "*Summarizer appends after each phase*\n\n"
         "## Active Constraints\n"
         f"{constraints or '(none extracted)'}\n\n"
         "## Unresolved Questions\n"
-        f"{questions or '(none identified)'}\n"
+        f"{questions or '(none identified)'}\n\n"
+        "## Failure Log\n"
+        "*Summarizer appends on failure*\n"
     )
     (_dir() / "task_memory.md").write_text(content)
+
+    # Flush any directives buffered before the file was ready
+    buffered = _directive_buffer[:]
+    _directive_buffer.clear()
+    for directive in buffered:
+        inject_user_directive(directive)
+
+
+def inject_user_directive(text: str) -> None:
+    """Append a timestamped [PENDING] bullet under ## Live User Directives."""
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    p = _dir() / "task_memory.md"
+    if not p.exists():
+        _directive_buffer.append(text)
+        return
+    content = p.read_text()
+    header = "## Live User Directives"
+    if header not in content:
+        _directive_buffer.append(text)
+        return
+    bullet = f"- [PENDING] [{timestamp}] {text}\n"
+    idx = content.index(header) + len(header)
+    # Find the end of the header line
+    newline_idx = content.index("\n", idx)
+    content = content[:newline_idx + 1] + bullet + content[newline_idx + 1:]
+    p.write_text(content)
+
+
+def load_pending_directives() -> str:
+    """Return all [PENDING] entries under Live User Directives as a string block."""
+    p = _dir() / "task_memory.md"
+    if not p.exists():
+        return ""
+    content = p.read_text()
+    header = "## Live User Directives"
+    if header not in content:
+        return ""
+    idx = content.index(header) + len(header)
+    # Extract section up to next ##
+    rest = content[idx:]
+    next_section = re.search(r"\n##\s", rest)
+    section = rest[:next_section.start()] if next_section else rest
+    pending = [line for line in section.splitlines() if "[PENDING]" in line]
+    if not pending:
+        return ""
+    return "## Pending User Directives\n" + "\n".join(pending)
+
+
+def mark_directives_processed() -> None:
+    """Replace all [PENDING] tags with [PROCESSED: <timestamp>] in task_memory.md."""
+    p = _dir() / "task_memory.md"
+    if not p.exists():
+        return
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    content = p.read_text()
+    content = re.sub(r"\[PENDING\]", f"[PROCESSED: {timestamp}]", content)
+    p.write_text(content)
+
+
+def append_phase_history(
+    phase_num: int,
+    phase_name: str,
+    outcome: str,
+    what_was_done: str,
+    gate_verdict: str,
+    failure_cause: str = "",
+    resolution: str = "",
+    good_practice: str = "",
+) -> None:
+    """Append a structured block under ## Phase History."""
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+    p = _dir() / "task_memory.md"
+    if not p.exists():
+        return
+    lines = [f"\n### Phase {phase_num}: {phase_name} — {outcome} [{timestamp}]"]
+    lines.append(f"- **What was done:** {what_was_done}")
+    lines.append(f"- **Gate verdict:** {gate_verdict}")
+    if outcome == "FAILURE":
+        if failure_cause:
+            lines.append(f"- **Root cause:** {failure_cause}")
+        if resolution:
+            lines.append(f"- **Resolution:** {resolution}")
+    elif outcome == "SUCCESS" and good_practice:
+        lines.append(f"- **Good practice:** {good_practice}")
+    block = "\n".join(lines) + "\n"
+
+    content = p.read_text()
+    header = "## Phase History"
+    if header not in content:
+        content += f"\n{header}\n*Summarizer appends after each phase*\n"
+    idx = content.index(header) + len(header)
+    newline_idx = content.index("\n", idx)
+    content = content[:newline_idx + 1] + block + content[newline_idx + 1:]
+    p.write_text(content)
+
+
+def append_failure_log(phase_num: int, cause: str, last_gate_feedback: str) -> None:
+    """Append a structured block under ## Failure Log."""
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+    p = _dir() / "task_memory.md"
+    if not p.exists():
+        return
+    truncated_feedback = last_gate_feedback[:400]
+    block = (
+        f"\n### Failure — Phase {phase_num} [{timestamp}]\n"
+        f"- **Cause:** {cause}\n"
+        f"- **Last gate feedback (truncated):**\n```\n{truncated_feedback}\n```\n"
+    )
+    content = p.read_text()
+    header = "## Failure Log"
+    if header not in content:
+        content += f"\n{header}\n*Summarizer appends on failure*\n"
+    idx = content.index(header) + len(header)
+    newline_idx = content.index("\n", idx)
+    content = content[:newline_idx + 1] + block + content[newline_idx + 1:]
+    p.write_text(content)
 
 
 def read_task_memory() -> str:
@@ -203,6 +337,143 @@ def archive_task_memory(task_slug: str) -> None:
     archive_path = _archive_dir() / f"{date_str}_{slug}.md"
     archive_path.write_text(p.read_text())
     p.write_text("")
+
+
+# ---------------------------------------------------------------------------
+# Grand Plan — stored at task level in <workspace>/.aifirm/grand_plan.md
+# ---------------------------------------------------------------------------
+
+def write_grand_plan(
+    session_id: str,
+    task: str,
+    phases_overview: str,
+    risks: str,
+    done_criteria: str,
+    model_name: str,
+) -> None:
+    """Write grand_plan.md. Call ONLY when the chief model is active."""
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    content = (
+        f"# Grand Plan — {session_id}\n"
+        f"_Created: {timestamp} | Last modified: {timestamp} | Modifications: 0_\n"
+        f"_Chief model: {model_name}_\n\n"
+        "## Mission\n"
+        f"{task}\n\n"
+        "## Strategic Phases Overview\n"
+        f"{phases_overview}\n\n"
+        "## Key Risks and Mitigations\n"
+        f"{risks}\n\n"
+        "## Definition of Done\n"
+        f"{done_criteria}\n\n"
+        "## Escalation Log\n"
+        "_No escalations yet._\n"
+    )
+    (_dir() / "grand_plan.md").write_text(content)
+
+
+def read_grand_plan() -> str:
+    """Read and return grand_plan.md content; returns empty string if not found."""
+    p = _dir() / "grand_plan.md"
+    return p.read_text() if p.exists() else ""
+
+
+def append_grand_plan_escalation(reason: str, decision: str, model_name: str) -> None:
+    """Append to Escalation Log, increment modification count, update timestamp."""
+    p = _dir() / "grand_plan.md"
+    if not p.exists():
+        return
+    content = p.read_text()
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    # Update modification count and last-modified timestamp
+    content = re.sub(
+        r"Modifications: (\d+)",
+        lambda m: f"Modifications: {int(m.group(1)) + 1}",
+        content,
+    )
+    content = re.sub(
+        r"Last modified: [\d\- :]+",
+        f"Last modified: {timestamp}",
+        content,
+    )
+
+    # Append to Escalation Log
+    entry = f"\n- [{timestamp}] ({model_name}) **Reason:** {reason} | **Decision:** {decision}\n"
+    if "## Escalation Log" in content:
+        idx = content.index("## Escalation Log") + len("## Escalation Log")
+        newline_idx = content.index("\n", idx)
+        content = content[:newline_idx + 1] + entry + content[newline_idx + 1:]
+    else:
+        content += f"\n## Escalation Log\n{entry}"
+    p.write_text(content)
+
+
+# ---------------------------------------------------------------------------
+# History Trend — stored globally in ~/.aifirm/history_trend.md
+# ---------------------------------------------------------------------------
+
+_VALID_EVENT_TYPES = {
+    "PHASE_SUCCESS", "PHASE_FAILURE", "GATE_LOOP", "TASK_COMPLETE",
+    "TASK_FAILED", "DEADLOOP_DETECTED", "ESCALATION",
+}
+
+
+def append_history_trend(
+    task: str,
+    phase: str,
+    event_type: str,
+    description: str,
+    resolution: str = "",
+) -> None:
+    """Append one row to ~/.aifirm/history_trend.md."""
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    def _sanitize(s: str) -> str:
+        return s.replace("|", "/").replace("\n", " ")
+
+    row = (
+        f"| {_sanitize(timestamp)} | {_sanitize(task[:40])} | {_sanitize(phase)} "
+        f"| {_sanitize(event_type)} | {_sanitize(description[:80])} | {_sanitize(resolution[:60])} |\n"
+    )
+    p = _firm_dir() / "history_trend.md"
+    with p.open("a") as f:
+        f.write(row)
+
+
+def check_deadloop(task: str, phase: str, event_type: str, threshold: int = 3) -> bool:
+    """Return True if the same (task prefix, phase, event_type) appears >= threshold times."""
+    p = _firm_dir() / "history_trend.md"
+    if not p.exists():
+        return False
+    task_prefix = task[:20].lower()
+    count = 0
+    for line in p.read_text().splitlines():
+        if not line.startswith("|") or "Timestamp" in line or "---" in line:
+            continue
+        cols = [c.strip() for c in line.split("|")[1:-1]]
+        if len(cols) >= 4:
+            if (
+                task_prefix in cols[1].lower()
+                and cols[2].strip() == phase
+                and cols[3].strip() == event_type
+            ):
+                count += 1
+    return count >= threshold
+
+
+def read_history_trend(n: int = 20) -> str:
+    """Return the last n data rows of history_trend.md as a markdown string."""
+    p = _firm_dir() / "history_trend.md"
+    if not p.exists():
+        return ""
+    lines = p.read_text().splitlines()
+    # Header rows (first 3: title, header, separator)
+    header_rows = [l for l in lines[:4] if l.strip()]
+    data_rows = [l for l in lines if l.startswith("|") and "Timestamp" not in l and "---" not in l]
+    recent = data_rows[-n:] if len(data_rows) > n else data_rows
+    if not recent:
+        return ""
+    return "\n".join(header_rows[:3]) + "\n" + "\n".join(recent)
 
 
 # ---------------------------------------------------------------------------
