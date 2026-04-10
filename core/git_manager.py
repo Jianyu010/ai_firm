@@ -9,8 +9,7 @@ import subprocess
 from pathlib import Path
 
 _GITIGNORE_ENTRIES = [
-    ".aifirm/knowledge/chroma/",
-    ".aifirm/knowledge/*.db",
+    "database/",
     ".aifirm/logs/",
     "__pycache__/",
     "*.pyc",

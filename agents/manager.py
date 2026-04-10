@@ -303,6 +303,7 @@ async def review(
     worker_results: list[dict],
     verification_report: list[dict] | None = None,
     current_phase: int = 1,
+    revision_count: int = 0,
 ) -> str:
     """Gate review: evaluate current phase results against the phase milestone."""
     parts = []
@@ -327,6 +328,22 @@ async def review(
             )
         verify_text = "\n\n## Actual File Contents & Verification Results\n" + "\n\n".join(sections)
 
+    pressure = ""
+    if revision_count >= 5:
+        pressure = (
+            f"\n\nMANDATORY: This phase has already been revised {revision_count} time(s). "
+            "Do not output [NEEDS_REVISION]. "
+            "If this phase is sufficient to move forward, output [PHASE_COMPLETE]. "
+            "If this is the final phase and the overall success criteria are met, output [APPROVED]. "
+            "If the milestone is still not met in a way that blocks progress, output [FAILED]."
+        )
+    elif revision_count >= 3:
+        pressure = (
+            f"\n\nNOTE: Workers have revised this phase {revision_count} time(s). "
+            "Approve unless there is a critical functional blocker preventing core use. "
+            "Minor polish issues, style concerns, or non-blocking edge cases should not trigger another revision."
+        )
+
     messages = [
         {
             "role": "user",
@@ -340,6 +357,7 @@ async def review(
                 "If this phase's milestone is met and more phases remain, output [PHASE_COMPLETE]. "
                 "If this is the final phase and all success criteria are met, output [APPROVED]. "
                 "Otherwise output [NEEDS_REVISION] or [FAILED]."
+                f"{pressure}"
             ),
         }
     ]

@@ -9,7 +9,6 @@ Bundle as app: pyinstaller aifirm.spec
 """
 
 import asyncio
-import json
 import os
 import sys
 from pathlib import Path
@@ -17,16 +16,19 @@ from pathlib import Path
 # Make project-root imports work regardless of invocation directory
 sys.path.insert(0, str(Path(__file__).parent))
 
-import ollama
 from PySide6.QtWidgets import QApplication, QMessageBox
 import qasync
 
 from core import blackboard, firm_memory, logger as disk_log, sandbox
+try:
+    from core import knowledge as knowledge_mod
+except Exception:
+    knowledge_mod = None  # type: ignore
 from core.workspace import scan as scan_workspace
 from core.graph import GRAPH
 from core.gui import ui, FirmWindow, StartupDialog, APP_STYLE
 from core.ollama_client import close as close_ollama, get_ctx_map, update_ctx_map
-from core.hardware_survey import ensure_survey, survey_models, estimate_ctx, SURVEY_PATH
+from core.hardware_survey import ensure_survey, survey_models, SURVEY_PATH
 from core.models import init as init_models, get_model, get_concurrency_info, compute_allowed_models
 from core.hardware_survey import load_survey as _load_cached_survey
 
@@ -34,34 +36,20 @@ from core.hardware_survey import load_survey as _load_cached_survey
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 def _build_initial_ctx_map() -> dict[str, int]:
-    """Sync: build starting ctx map for the dialog (hardcoded + cache + Ollama list)."""
-    from core.ollama_client import _CTX
-    ctx: dict[str, int] = dict(_CTX)
+    """Build starting ctx map from the cached hardware survey only.
 
-    # Load cached survey values (override hardcoded)
-    try:
-        if SURVEY_PATH.exists():
-            data = json.loads(SURVEY_PATH.read_text())
-            for name, info in data.get("models", {}).items():
-                ctx[name] = info["ctx"]
-    except (OSError, json.JSONDecodeError, KeyError):
-        pass
-
-    # Add new models from Ollama (sync, may fail if Ollama is down)
-    try:
-        client = ollama.Client(host="http://127.0.0.1:11434")
-        for m in client.list().models:
-            if m.model not in ctx:
-                try:
-                    det = client.show(m.model).details
-                    param_size = getattr(det, "parameter_size", "") if det else ""
-                except Exception:
-                    param_size = ""
-                ctx[m.model] = estimate_ctx(param_size, m.size or 0)
-    except Exception:
-        pass
-
-    return ctx
+    AI Firm should not show a baked-in model list. If the survey file does not
+    exist yet, the startup dialog begins empty and the background survey
+    populates it on first run.
+    """
+    cached = _load_cached_survey()
+    if not cached:
+        return {}
+    return {
+        name: info["ctx"]
+        for name, info in cached.get("models", {}).items()
+        if "ctx" in info
+    }
 
 
 # ── Async firm runner ─────────────────────────────────────────────────────────
@@ -235,6 +223,21 @@ async def run_firm(
         update_ctx_map(ctx_map)
         update_ctx_map(_user_ctx)   # user spinbox values always win
         _log_model_summary(survey)
+        if knowledge_mod is not None and getattr(knowledge_mod.kb(), "_ready", False):
+            ui.log_event(
+                "[cyan]Knowledge Base[/cyan] ChromaDB ready — facts and patterns will be saved"
+            )
+        else:
+            status = ""
+            if knowledge_mod is not None:
+                try:
+                    status = getattr(knowledge_mod.kb(), "_status", "")
+                except Exception:
+                    status = ""
+            ui.log_event(
+                "[dim yellow]Knowledge Base[/dim yellow] not ready"
+                + (f" — {status}" if status else "")
+            )
     except Exception as exc:
         ui.log_event(f"[red]System[/red] survey failed ({exc}), using defaults")
 
@@ -251,10 +254,11 @@ async def run_firm(
                 )
                 tier = final_state.get("tier", "BUILD")
 
-                if tier == "BUILD":
+                if tier in ("BUILD", "QUICK"):
                     decision = final_state.get("gate_decision", "COMPLETE")
+                    prefix = "QUICK ACTION FINISHED" if tier == "QUICK" else "TASK FINISHED"
                     ui.show_task_complete(
-                        f"TASK FINISHED  ·  Gate: {decision}"
+                        f"{prefix}  ·  Gate: {decision}"
                         f"  ·  logs → .aifirm/logs"
                     )
                     _append_results(final_state, cwd)
@@ -417,4 +421,16 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    # When frozen (PyInstaller), sys.executable points to the app bundle wrapper.
+    # Workers call sys.executable -c "code" or sys.executable script.py, which
+    # triggers this entry point. Detect that and run the code without starting the GUI.
+    if getattr(sys, 'frozen', False) and len(sys.argv) > 1:
+        _arg = sys.argv[1]
+        if _arg == '-c' and len(sys.argv) > 2:
+            exec(sys.argv[2])   # noqa: S102
+            sys.exit(0)
+        elif _arg.endswith('.py') and os.path.isfile(_arg):
+            with open(_arg) as _f:
+                exec(_f.read())  # noqa: S102
+            sys.exit(0)
     main()

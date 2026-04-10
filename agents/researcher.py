@@ -9,6 +9,7 @@ import httpx
 from core.ollama_client import chat_with_tools, load_prompt
 from core import firm_memory
 from core import knowledge as knowledge_mod
+from core.display import ui
 from core.models import get_model
 _SYSTEM = load_prompt("researcher")
 
@@ -140,17 +141,35 @@ async def research(task: str, plan: str, scenarios: str = "") -> str:
         max_iterations=10,   # up to ~5 fetches + thinking
     )
 
-    # Workstream 6C: Store fetched summaries as facts in the KB
-    if _fetched_urls and result:
+    # Workstream 6C: Store research outputs in the KB
+    if result:
         try:
-            tags = firm_memory._extract_tags(task)
-            knowledge_mod.kb().add_fact(
-                content=result[:400],
-                source=_fetched_urls[0],
-                tags=tags,
-                task=task,
-            )
-        except Exception:
-            pass
+            kb = knowledge_mod.kb()
+            if getattr(kb, "_ready", False):
+                tags = firm_memory._extract_tags(task)
+                source = _fetched_urls[0] if _fetched_urls else "research_session"
+                kb.add_fact(
+                    content=result[:2000],
+                    source=source,
+                    tags=tags,
+                    task=task,
+                )
+                kb.add_pattern(
+                    content=result[:1200],
+                    pattern_type="PLANNING",
+                    tags=tags,
+                    outcome="SUCCESS",
+                )
+                ui.log_event(
+                    f"[cyan]KB[/cyan] research saved: {max(1, len(_fetched_urls))} source(s), "
+                    f"{len(result)} chars"
+                )
+            else:
+                status = getattr(kb, "_status", "knowledge base unavailable")
+                ui.log_event(
+                    f"[dim yellow]KB[/dim yellow] research not saved — {status}"
+                )
+        except Exception as exc:
+            ui.log_event(f"[dim yellow]KB[/dim yellow] research save failed: {exc}")
 
     return result

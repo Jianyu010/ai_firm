@@ -1,9 +1,9 @@
 """
 core/knowledge.py — Obsidian + ChromaDB knowledge base for AI Firm.
 
-Storage (firm-level, global):
-  ~/.aifirm/knowledge/chroma/   — ChromaDB persistent client
-  ~/.aifirm/knowledge/vault/    — Obsidian vault
+Storage (firm-level, project-local):
+  <project>/database/knowledge/chroma/   — ChromaDB persistent client
+  <project>/database/knowledge/vault/    — Obsidian vault
 
 Collections: facts, patterns
 Embedding model: all-MiniLM-L6-v2 (sentence-transformers, ~80MB, fully local)
@@ -15,8 +15,9 @@ import re
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
+from core.paths import DATABASE_DIR
 
-_FIRM_KNOWLEDGE = Path.home() / ".aifirm" / "knowledge"
+_FIRM_KNOWLEDGE = DATABASE_DIR / "knowledge"
 _CHROMA_DIR = _FIRM_KNOWLEDGE / "chroma"
 _VAULT_DIR = _FIRM_KNOWLEDGE / "vault"
 
@@ -69,6 +70,7 @@ class KnowledgeBase:
         self._facts = None
         self._patterns = None
         self._ready = False
+        self._status = "Knowledge base not initialized yet."
         self._init()
 
     def _init(self) -> None:
@@ -97,11 +99,16 @@ class KnowledgeBase:
             self._facts = self._client.get_or_create_collection("facts")
             self._patterns = self._client.get_or_create_collection("patterns")
             self._ready = True
-        except ImportError:
-            # chromadb or sentence-transformers not installed — degrade gracefully
+            self._status = f"Ready — storage at {_FIRM_KNOWLEDGE}"
+        except ImportError as exc:
             self._ready = False
-        except Exception:
+            self._status = (
+                "Dependencies unavailable — install chromadb and sentence-transformers "
+                f"({exc})"
+            )
+        except Exception as exc:
             self._ready = False
+            self._status = f"Initialization failed: {exc}"
 
     def _embed(self, text: str) -> list[float]:
         return self._model.encode([text])[0].tolist()

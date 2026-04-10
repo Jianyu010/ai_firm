@@ -41,7 +41,7 @@ class FirmState(TypedDict):
     task: str
     workspace: str          # absolute path — workers write files here
     workspace_scan: dict    # existing file summary for Manager assessment
-    tier: str               # "DIRECT" | "CONSULT" | "BUILD" — set by router
+    tier: str               # "DIRECT" | "CONSULT" | "QUICK" | "BUILD" — set by router
     plan: str
     roles: list[dict]
     worker_results: Annotated[list[dict], operator.add]
@@ -92,7 +92,7 @@ class FirmState(TypedDict):
 
 async def router_node(state: FirmState) -> dict:
     """
-    First node in the graph. Classifies the task into DIRECT / CONSULT / BUILD.
+    First node in the graph. Classifies the task into DIRECT / CONSULT / QUICK / BUILD.
     DIRECT tasks are answered inline here without entering the planning pipeline.
     """
     ui.log_event("[bold cyan]Router[/bold cyan] classifying task...")
@@ -123,6 +123,8 @@ def route_router(state: FirmState) -> str:
         return "end"
     elif tier == "CONSULT":
         return "consult"
+    elif tier == "QUICK":
+        return "quick_action"
     return "manager_plan"
 
 
@@ -141,6 +143,239 @@ async def consult_node(state: FirmState) -> dict:
 
 def route_consult(state: FirmState) -> str:
     return "manager_plan" if state.get("tier") == "BUILD" else "end"
+
+
+_QUICK_VERIFY_SYSTEM = (
+    "You are a lightweight verifier for a one-shot task. "
+    "Check whether the worker's self-report is consistent with the observed artifacts. "
+    "Output exactly one of:\n"
+    "[QUICK_OK] <one sentence confirming the action appears complete>\n"
+    "[QUICK_FAIL] <one sentence naming the blocking inconsistency>\n"
+    "Do not ask for improvements, polish, or future work."
+)
+
+
+def _ensure_quick_artifacts(workspace: str, task: str, result: dict) -> dict:
+    """Ensure QUICK runs leave behind report artifacts for verification and memory."""
+    ws = Path(workspace)
+    meta_reports = ws / "meta" / "reports"
+    meta_jsons = ws / "meta" / "jsons"
+    meta_reports.mkdir(parents=True, exist_ok=True)
+    meta_jsons.mkdir(parents=True, exist_ok=True)
+
+    report_rel = "meta/reports/quick_action_report.md"
+    manifest_rel = "meta/jsons/quick_action_manifest.json"
+    report_path = ws / report_rel
+    manifest_path = ws / manifest_rel
+
+    sandbox = result.setdefault("sandbox", {})
+    files_created = sandbox.setdefault("files_created", [])
+    output = result.get("output", "").strip() or "(no worker summary)"
+    error = result.get("_error", "")
+
+    if not report_path.exists():
+        report_path.write_text(
+            "# Quick Action Report\n\n"
+            f"## Task\n{task}\n\n"
+            f"## Status\n{'FAILED' if error else 'COMPLETED'}\n\n"
+            "## Worker Summary\n"
+            f"{output[:4000]}\n\n"
+            "## Worker Error\n"
+            f"{error or '(none)'}\n"
+        )
+    if report_rel not in files_created:
+        files_created.append(report_rel)
+
+    if not manifest_path.exists():
+        import json as _json
+
+        manifest = {
+            "task": task,
+            "status": "FAILED" if error else "COMPLETED",
+            "artifact_files": sorted(files_created),
+            "worker_summary": output[:1000],
+            "worker_error": error,
+        }
+        manifest_path.write_text(_json.dumps(manifest, indent=2))
+    if manifest_rel not in files_created:
+        files_created.append(manifest_rel)
+
+    return result
+
+
+async def quick_action_node(state: FirmState) -> dict:
+    """
+    QUICK tier: single-worker execution for self-contained operational tasks.
+    Skips planning, chamber review, and multi-phase orchestration.
+    """
+    import uuid
+
+    ui.log_event("[bold green]Quick Action[/bold green] running direct execution...")
+    ui.set_build_mode(False)
+    ui.set_manager("Running quick action worker...", mode="QUICK ACTION")
+
+    initialize_workspace_dirs(state["workspace"])
+    session_id = uuid.uuid4().hex[:8].upper()
+    constitution = firm_memory.write_constitution(session_id, state["task"], state["task"])
+    firm_memory.write_task_memory(goal=state["task"], phase=1, total_phases=1)
+    firm_memory.append_key_decision(
+        "Router",
+        "Task classified as QUICK — using direct single-worker execution.",
+    )
+
+    role = {
+        "role_id": "quick_worker",
+        "title": "Quick Action Worker",
+        "backstory": (
+            "You are a fast, pragmatic operations engineer. "
+            "You complete one-shot tasks directly, keep changes minimal, and leave behind "
+            "clear artifacts describing what was done."
+        ),
+        "model": get_model("detail_technician"),
+        "task": (
+            f"{state['task']}\n\n"
+            "Treat this as a one-shot operational task, not a multi-phase project. "
+            "Use the smallest workable sequence of tool calls. "
+            "If code is useful, write and run it. "
+            "Always write `meta/reports/quick_action_report.md` summarizing exactly what you changed. "
+            "If you mutate existing files or folders, also write "
+            "`meta/jsons/quick_action_manifest.json` listing the affected paths and actions taken."
+        ),
+        "output_format": (
+            "Complete the task fully. Write `meta/reports/quick_action_report.md`. "
+            "For mutating actions, also write `meta/jsons/quick_action_manifest.json`. "
+            "Respond with a concise summary of the completed action."
+        ),
+        "receives_from": [],
+    }
+
+    ui.add_agent(role)
+    result = await _run_role_safe(role, {}, state["workspace"])
+    result = _ensure_quick_artifacts(state["workspace"], state["task"], result)
+    ui.set_manager(result.get("output", "(no output)")[:2000], mode="QUICK ACTION")
+
+    if result.get("_error"):
+        firm_memory.append_key_decision(
+            "Quick Worker",
+            f"Execution raised an error: {result.get('_error', '')[:240]}",
+        )
+    else:
+        firm_memory.append_key_decision(
+            "Quick Worker",
+            result.get("output", "(no output)")[:240],
+        )
+
+    return {
+        "tier": "QUICK",
+        "constitution": constitution,
+        "worker_results": [result],
+        "phase_worker_results": [result],
+        "current_phase": 1,
+        "events": ["Quick action worker completed"],
+    }
+
+
+async def quick_verify_node(state: FirmState) -> dict:
+    """
+    Signal-only verification for QUICK tasks.
+    Checks tracked artifacts without replaying the mutating action.
+    """
+    ws = Path(state["workspace"])
+    results = state.get("phase_worker_results", [])
+    report: list[dict] = []
+    blocking_issues: list[str] = []
+
+    ui.log_event("[bold green]Quick Verify[/bold green] checking quick action artifacts...")
+
+    if not results:
+        blocking_issues.append("No quick worker result was produced.")
+    else:
+        result = results[0]
+        worker_error = result.get("_error", "")
+        files = result.get("sandbox", {}).get("files_created", [])
+
+        if worker_error:
+            blocking_issues.append(f"Worker reported an error: {worker_error[:240]}")
+
+        for rel in files:
+            full = ws / rel
+            entry = {"file": rel, "content": "", "checks": []}
+
+            if not full.exists():
+                entry["checks"].append("missing: expected artifact not found")
+                blocking_issues.append(f"Artifact missing on disk: {rel}")
+                report.append(entry)
+                continue
+
+            content = full.read_text(errors="replace")
+            entry["content"] = content[:4000]
+            entry["checks"].append("exists: OK")
+
+            if rel.endswith(".py"):
+                try:
+                    ast.parse(content)
+                    entry["checks"].append("syntax: OK")
+                except SyntaxError as exc:
+                    entry["checks"].append(f"syntax ERROR: {exc}")
+                    blocking_issues.append(f"Syntax error in {rel}: {exc}")
+
+            report.append(entry)
+            ui.log_event(f"[green]Quick Verify[/green] {rel}: {' | '.join(entry['checks'])}")
+
+        worker_output = result.get("output", "")
+        files_summary = ", ".join(files) if files else "(no tracked files)"
+        checks_summary = "\n".join(
+            f"- {item['file']}: {' | '.join(item['checks'])}" for item in report
+        ) or "(no artifact checks)"
+        llm_raw = await chat(
+            get_model("summarizer"),
+            _QUICK_VERIFY_SYSTEM,
+            [{
+                "role": "user",
+                "content": (
+                    f"## Task\n{state['task']}\n\n"
+                    f"## Worker Output\n{worker_output[:2000]}\n\n"
+                    f"## Tracked Artifacts\n{files_summary}\n\n"
+                    f"## Artifact Checks\n{checks_summary}\n\n"
+                    "Is the worker's self-report consistent with the observed artifacts?"
+                ),
+            }],
+        )
+
+        llm_text = llm_raw.strip()
+        if not worker_error and not llm_text.startswith("[QUICK_OK]"):
+            blocking_issues.append(llm_text.replace("[QUICK_FAIL]", "").strip() or "LLM consistency check failed")
+
+    if blocking_issues:
+        detail = "; ".join(blocking_issues)[:400]
+        ui.set_gate("FAILED", detail[:100])
+        ui.log_event(f"[red]Quick Verify[/red] FAILED — {detail[:140]}")
+        firm_memory.append_key_decision("Quick Verify", f"FAILED: {detail}")
+        return {
+            "verification_report": report,
+            "gate_decision": "FAILED",
+            "gate_feedback": detail,
+            "phase_outcome": "FAILURE",
+            "phase_failure_cause": detail,
+            "events": [f"Quick verify failed: {detail[:80]}"],
+        }
+
+    ui.set_gate("APPROVED", "Quick action verified")
+    ui.log_event("[green]Quick Verify[/green] APPROVED")
+    firm_memory.append_key_decision("Quick Verify", "Quick action artifacts passed signal-only verification.")
+    return {
+        "verification_report": report,
+        "gate_decision": "APPROVED",
+        "gate_feedback": "Quick action verified",
+        "phase_outcome": "SUCCESS",
+        "phase_failure_cause": "",
+        "events": ["Quick verify approved"],
+    }
+
+
+async def quick_phase_summarize_node(state: FirmState) -> dict:
+    """QUICK-specific wrapper around phase summarization without phase-transition routing."""
+    return await phase_summarize_node(state)
 
 
 async def manager_plan_node(state: FirmState) -> dict:
@@ -232,6 +467,14 @@ async def manager_plan_node(state: FirmState) -> dict:
             total_phases=phase_count,
         )
         ui.log_event("[cyan]Memory[/cyan] task_memory.md initialised")
+        firm_memory.append_key_decision(
+            "Manager",
+            f"Initial plan created with {phase_count} phase(s).",
+        )
+        import re as _plan_re
+        phase_names = _plan_re.findall(r"#{1,3} Phase \d+:?\s*([^\n]+)", plan)
+        for name in phase_names[:6]:
+            firm_memory.append_key_decision("Manager", f"Phase planned: {name}")
         updates["constitution"] = constitution
 
         # Workstream 2B: Write grand plan if chief model is active
@@ -266,6 +509,11 @@ async def manager_plan_node(state: FirmState) -> dict:
                     state["workspace"],
                 )
                 ui.log_event("[yellow]Git[/yellow] no remote — alert shown (non-blocking)")
+    else:
+        firm_memory.append_key_decision(
+            "Manager",
+            f"Revision {rev} plan produced to address gate/chamber feedback.",
+        )
 
     return updates
 
@@ -347,6 +595,12 @@ async def deliberation_node(state: FirmState) -> dict:
         f"[cyan]Briefing[/cyan] summon_budget={budget}, "
         f"tripwires={len(tripwires)}, "
         f"open_questions={len(briefing.get('open_questions', []))}"
+    )
+    firm_memory.append_key_decision(
+        "Chamber",
+        "Plan refined after assistant-manager consensus; "
+        f"briefing package created with {len(tripwires)} tripwire(s) and "
+        f"{len(briefing.get('open_questions', []))} open question(s).",
     )
 
     return {
@@ -1245,6 +1499,7 @@ async def gate_node(state: FirmState) -> dict:
         state.get("phase_worker_results", []),
         state.get("verification_report", []),
         current_phase=phase,
+        revision_count=state.get("revision_count", 0),
     )
 
     decision = "NEEDS_REVISION"
@@ -1275,6 +1530,22 @@ async def gate_node(state: FirmState) -> dict:
         ui.log_event(f"[magenta]Gate[/magenta] obstacle #{retry_count}: {obstacle_type}")
         updates["obstacle_retry_count"] = retry_count
         updates["last_obstacle_type"] = obstacle_type
+        if decision == "FAILED":
+            updates["phase_failure_cause"] = clean[:400]
+        firm_memory.append_key_decision(
+            "Gate",
+            f"Phase {phase} returned {decision} ({obstacle_type}): {clean[:240]}",
+        )
+        try:
+            firm_memory.append_history_trend(
+                task=state["task"],
+                phase=str(phase),
+                event_type="GATE_LOOP",
+                description=clean[:80],
+                resolution=obstacle_type,
+            )
+        except Exception:
+            pass
 
         # Write structured gate_feedback.json — workers receive this as a first-class artifact,
         # bypassing any summarization that might strip the specific complaints.
@@ -1328,6 +1599,10 @@ async def gate_node(state: FirmState) -> dict:
     else:
         # Phase complete or approved — clear the gate_feedback artifact so next
         # phase workers don't inherit stale revision requirements.
+        firm_memory.append_key_decision(
+            "Gate",
+            f"Phase {phase} accepted with decision {decision}.",
+        )
         try:
             if gate_fb_path.exists():
                 gate_fb_path.unlink()
@@ -1381,6 +1656,10 @@ async def phase_review_node(state: FirmState) -> dict:
 
     if product_ok and tech_ok:
         ui.log_event("[blue]Chamber review[/blue] → both agents satisfied — proceeding")
+        firm_memory.append_key_decision(
+            "Chamber Review",
+            f"{label} artifacts accepted by both review agents.",
+        )
         return {
             "chamber_prior_veto_feedback": prior_veto_feedback,
             "events": [f"Chamber review: PHASE_OK ({label})"],
@@ -1405,6 +1684,11 @@ async def phase_review_node(state: FirmState) -> dict:
     ui.log_event(
         f"[blue]Chamber review[/blue] → {'unanimous' if unanimous else 'split'} veto "
         f"(#{new_veto_count}) — rework needed"
+    )
+    firm_memory.append_key_decision(
+        "Chamber Review",
+        f"{label} received a {'unanimous' if unanimous else 'split'} veto "
+        f"(#{new_veto_count}).",
     )
 
     updates: dict = {
@@ -1477,10 +1761,8 @@ def route_phase_review(state: FirmState) -> str:
     if "PHASE_OK" in last or gate == "CHAMBER_SPLIT_AUTOAPPROVED":
         return "cleanup"
 
-    # All veto paths → recruiter_spawn for rework
-    # (force_escalation=True is already set for unanimous budget-exhausted vetoes;
-    #  the super-manager will be invoked at the start of the next Manager revision call)
-    return "recruiter_spawn"
+    # Vetoes route through manager revision so revision_count pressure applies
+    return "manager_plan_revision"
 
 
 def route_after_cleanup(state: FirmState) -> str:
@@ -1748,15 +2030,26 @@ async def phase_summarize_node(state: FirmState) -> dict:
     phase_name = _extract_phase_name(plan, phase)
 
     # Derive what_was_done from phase_worker_results titles
-    worker_titles = [r.get("title", r.get("role_id", "worker")) for r in state.get("phase_worker_results", [])[:3]]
+    worker_titles = [r.get("title", r.get("role_id", "worker")) for r in state.get("phase_worker_results", [])[:4]]
     what_was_done = "; ".join(worker_titles) if worker_titles else "(no workers)"
+    files_produced: list[str] = []
+    for result in state.get("phase_worker_results", []):
+        files_produced.extend(result.get("sandbox", {}).get("files_created", []))
 
     # Derive good_practice string
     if outcome == "SUCCESS":
+        worker_summary = ", ".join(worker_titles) if worker_titles else "none"
+        file_summary = ", ".join(files_produced[:6]) if files_produced else "none"
         if revision_count == 0:
-            good_practice = "Phase passed gate on first attempt"
+            good_practice = (
+                f"Phase passed first attempt. Workers: {worker_summary}. "
+                f"Files: {file_summary}."
+            )
         else:
-            good_practice = f"Recovered after {revision_count} gate revision(s)"
+            good_practice = (
+                f"Recovered after {revision_count} revision(s). "
+                f"Workers: {worker_summary}. Files: {file_summary}."
+            )
     else:
         good_practice = ""
 
@@ -2079,7 +2372,7 @@ def route_phase_pivot(state: FirmState) -> str:
     return "manager_plan_revision" if "adapting" in last else "recruiter_spawn"
 
 
-REVISION_CAP = 15   # high cap — should converge naturally well before this
+REVISION_CAP = 5
 
 # How many consecutive NEEDS_REVISION cycles before a reactive summon is triggered
 _SUMMON_TRIGGER_DEPTH = 4
@@ -2205,6 +2498,18 @@ async def summon_node(state: FirmState) -> dict:
     updated_tripwires = resolution.get("updated_tripwires", [])
 
     ui.log_event(f"[cyan]Summon[/cyan] resolution: {decision_text[:120]}")
+    firm_memory.append_key_decision(
+        "Summon",
+        f"Strong-model escalation resolved: {decision_text[:240]}",
+    )
+    try:
+        firm_memory.append_grand_plan_escalation(
+            reason=packet.get("manager_hypothesis", "")[:160],
+            decision=decision_text[:160],
+            model_name=get_model("manager"),
+        )
+    except Exception:
+        pass
 
     # Update briefing package with any new tripwires
     updated_briefing = dict(state.get("briefing_package", {}))
@@ -2235,6 +2540,9 @@ def route_gate(state: FirmState) -> str:
         return "recruiter_spawn"
     else:
         rev = state.get("revision_count", 0)
+        if state.get("force_escalation") and state.get("summon_budget", 0) > 0:
+            ui.log_event("[yellow]Gate[/yellow] force escalation active — triggering summon")
+            return "summon"
         if rev >= REVISION_CAP:
             ui.log_event(f"[red]Revision cap ({REVISION_CAP}) reached — forcing end[/red]")
             return "summarize"
@@ -2263,6 +2571,9 @@ def build_graph():
 
     g.add_node("router",                router_node)
     g.add_node("consult",               consult_node)
+    g.add_node("quick_action",          quick_action_node)
+    g.add_node("quick_verify",          quick_verify_node)
+    g.add_node("quick_phase_summarize", quick_phase_summarize_node)
     g.add_node("manager_plan",          manager_plan_node)
     g.add_node("explore_and_research",  explore_and_research_node)
     g.add_node("deliberation",          deliberation_node)
@@ -2290,16 +2601,20 @@ def build_graph():
 
     g.set_entry_point("router")
 
-    # Router: classify task → DIRECT (end inline) | CONSULT → consult_node | BUILD → manager_plan
+    # Router: classify task → DIRECT | CONSULT | QUICK | BUILD
     g.add_conditional_edges("router", route_router, {
         "end":          END,
         "consult":      "consult",
+        "quick_action": "quick_action",
         "manager_plan": "manager_plan",
     })
     g.add_conditional_edges("consult", route_consult, {
         "manager_plan": "manager_plan",
         "end":          END,
     })
+    g.add_edge("quick_action", "quick_verify")
+    g.add_edge("quick_verify", "quick_phase_summarize")
+    g.add_edge("quick_phase_summarize", "summarize")
 
     # Initial plan: Manager → [Exploration + Research in parallel] → Chamber → Rejector
     g.add_edge("manager_plan",         "explore_and_research")
@@ -2339,11 +2654,11 @@ def build_graph():
         "summon":                "summon",             # reactive summon (deeply stuck)
     })
 
-    # Chamber review: → [cleanup→advance/readme | recruiter_spawn for rework]
+    # Chamber review: → [cleanup→advance/readme | manager_plan_revision for rework]
     g.add_conditional_edges("phase_review", route_phase_review, {
-        "cleanup":         "cleanup",
-        "readme":          "readme",        # APPROVED + both OK (no cleanup needed for final)
-        "recruiter_spawn": "recruiter_spawn",
+        "cleanup":               "cleanup",
+        "readme":                "readme",        # APPROVED + both OK (no cleanup needed for final)
+        "manager_plan_revision": "manager_plan_revision",
     })
     # After cleanup: advance phase or summarize (based on original gate decision)
     g.add_conditional_edges("cleanup", route_after_cleanup, {

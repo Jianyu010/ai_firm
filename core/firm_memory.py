@@ -2,7 +2,7 @@
 Firm-wide persistent memory management.
 
 Two storage tiers:
-  ~/.aifirm/                  — firm-level (global, shared across all projects)
+  <project>/database/         — firm-level (shared across all workspaces in this repo)
     firm_memory.md            — append-only cross-run log
     pattern_library.md        — indexed known patterns
     success_board.md          — structured outcome table (successes)
@@ -18,11 +18,12 @@ from __future__ import annotations
 import re
 from datetime import datetime
 from pathlib import Path
+from core.paths import DATABASE_DIR
 
 _WORKSPACE: Path | None = None
 
-# Global firm home — shared across all workspaces
-_FIRM_HOME: Path = Path.home() / ".aifirm"
+# Project-local firm home — shared across all workspaces
+_FIRM_HOME: Path = DATABASE_DIR
 
 # In-memory cache of the current run's constitution
 _constitution: str = ""
@@ -65,7 +66,7 @@ def _archive_dir() -> Path:
 
 
 def _firm_dir() -> Path:
-    """Firm-level directory: ~/.aifirm/ — shared across all workspaces."""
+    """Firm-level directory: <project>/database/ — shared across all workspaces."""
     return _FIRM_HOME
 
 
@@ -263,6 +264,38 @@ def mark_directives_processed() -> None:
     p.write_text(content)
 
 
+def append_key_decision(source: str, text: str) -> None:
+    """Append a timestamped bullet under ## Key Decisions Made."""
+    p = _dir() / "task_memory.md"
+    if not p.exists():
+        return
+
+    clean = re.sub(r"\s+", " ", text).strip()
+    if not clean:
+        return
+
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    bullet = f"- [{timestamp}] {source}: {clean}\n"
+    content = p.read_text()
+    header = "## Key Decisions Made"
+
+    if header not in content:
+        content += f"\n{header}\n{bullet}"
+        p.write_text(content)
+        return
+
+    placeholder = "(empty at start — Manager appends during run)"
+    if placeholder in content:
+        content = content.replace(placeholder, bullet.rstrip(), 1)
+        p.write_text(content)
+        return
+
+    idx = content.index(header) + len(header)
+    newline_idx = content.index("\n", idx)
+    content = content[:newline_idx + 1] + bullet + content[newline_idx + 1:]
+    p.write_text(content)
+
+
 def append_phase_history(
     phase_num: int,
     phase_name: str,
@@ -409,7 +442,7 @@ def append_grand_plan_escalation(reason: str, decision: str, model_name: str) ->
 
 
 # ---------------------------------------------------------------------------
-# History Trend — stored globally in ~/.aifirm/history_trend.md
+# History Trend — stored globally in <project>/database/history_trend.md
 # ---------------------------------------------------------------------------
 
 _VALID_EVENT_TYPES = {
@@ -425,7 +458,7 @@ def append_history_trend(
     description: str,
     resolution: str = "",
 ) -> None:
-    """Append one row to ~/.aifirm/history_trend.md."""
+    """Append one row to database/history_trend.md."""
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     def _sanitize(s: str) -> str:
@@ -477,7 +510,7 @@ def read_history_trend(n: int = 20) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Firm Memory (cross-run log) — stored globally in ~/.aifirm/
+# Firm Memory (cross-run log) — stored globally in database/
 # ---------------------------------------------------------------------------
 
 def read_firm_memory(n: int = 10) -> str:
@@ -519,7 +552,7 @@ def append_firm_memory(
 
 
 # ---------------------------------------------------------------------------
-# Pattern Library — stored globally in ~/.aifirm/
+# Pattern Library — stored globally in database/
 # ---------------------------------------------------------------------------
 
 def read_relevant_patterns(keywords: list[str]) -> str:
@@ -548,7 +581,7 @@ def append_pattern(section: str, pattern: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Outcome Boards — stored globally in ~/.aifirm/
+# Outcome Boards — stored globally in database/
 # ---------------------------------------------------------------------------
 
 def append_board_row(

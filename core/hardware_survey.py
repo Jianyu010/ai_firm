@@ -2,8 +2,8 @@
 Hardware survey — discovers system RAM, installed Ollama models, and their
 actual RAM footprint when loaded with the configured context length.
 
-Results are cached to ~/.aifirm/hardware_survey.json and reused on subsequent
-launches.  A rescan can be triggered manually from the GUI.
+Results are cached to database/hardware_survey.json and reused on subsequent
+launches. A rescan can be triggered manually from the GUI.
 """
 
 import asyncio
@@ -15,8 +15,9 @@ from pathlib import Path
 from typing import Callable
 
 import ollama
+from core.paths import DATABASE_DIR
 
-SURVEY_PATH = Path.home() / ".aifirm" / "hardware_survey.json"
+SURVEY_PATH = DATABASE_DIR / "hardware_survey.json"
 _HOST = "http://127.0.0.1:11434"
 
 

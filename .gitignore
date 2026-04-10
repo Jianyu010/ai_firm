@@ -8,3 +8,4 @@ __pycache__/
 *.pyc
 *.pyo
 aifirm_memory/
+database/
