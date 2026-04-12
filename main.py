@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from PySide6.QtWidgets import QApplication, QMessageBox
 import qasync
 
-from core import blackboard, firm_memory, logger as disk_log, sandbox
+from core import blackboard, firm_memory, logger as disk_log, sandbox, resume_state
 try:
     from core import knowledge as knowledge_mod
 except Exception:
@@ -91,6 +91,42 @@ def _make_initial_state(task: str, cwd: Path, ws_scan: dict) -> dict:
         "phase_review_veto_count":  0,
         "chamber_veto_feedback":    "",
         "chamber_prior_veto_feedback": "",
+        "run_id":              "",
+        "task_key":            "",
+        "run_status":          "RUNNING",
+        "is_resume":           False,
+        "resume_entrypoint":   "manager_plan",
+        "resume_summary":      "",
+    }
+
+
+def _build_resume_state(saved: dict, cwd: Path, ws_scan: dict) -> dict:
+    base = _make_initial_state(saved.get("task_text", ""), cwd, ws_scan)
+    return {
+        **base,
+        "task": saved.get("task_text", base["task"]),
+        "tier": saved.get("tier", base["tier"]),
+        "plan": saved.get("plan", ""),
+        "worker_results": saved.get("worker_results", []),
+        "verification_report": saved.get("verification_report", []),
+        "current_phase": saved.get("current_phase", 1),
+        "phase_worker_results": saved.get("phase_worker_results", []),
+        "gate_feedback": saved.get("gate_feedback", ""),
+        "revision_count": saved.get("revision_count", 0),
+        "constitution": saved.get("constitution", ""),
+        "grand_plan": saved.get("grand_plan", ""),
+        "briefing_package": saved.get("briefing_package", {}),
+        "phase_outcome": saved.get("phase_outcome", ""),
+        "phase_failure_cause": saved.get("phase_failure_cause", ""),
+        "phase_failure_resolution": saved.get("phase_failure_resolution", ""),
+        "phase_review_veto_count": saved.get("phase_review_veto_count", 0),
+        "run_id": saved.get("run_id", ""),
+        "task_key": saved.get("task_key", ""),
+        "run_status": "RUNNING",
+        "is_resume": True,
+        "resume_entrypoint": saved.get("resume_entrypoint", "manager_plan"),
+        "resume_summary": saved.get("resume_brief", ""),
+        "events": [f"Resuming interrupted run {saved.get('run_id', '')}"],
     }
 
 
@@ -174,6 +210,7 @@ async def run_firm(
     ctx_overrides: dict[str, int] | None = None,
     prefetched_survey: dict | None = None,
     disabled_models: set[str] | None = None,
+    resume_payload: dict | None = None,
 ) -> None:
     """
     Conversation loop — runs until the window is closed.
@@ -223,6 +260,11 @@ async def run_firm(
         update_ctx_map(ctx_map)
         update_ctx_map(_user_ctx)   # user spinbox values always win
         _log_model_summary(survey)
+        if pending_initial_state is not None and not pending_initial_state.get("allowed_models"):
+            pending_initial_state["allowed_models"] = compute_allowed_models()
+            loaded_constitution = firm_memory.load_constitution()
+            if loaded_constitution and not pending_initial_state.get("constitution"):
+                pending_initial_state["constitution"] = loaded_constitution
         if knowledge_mod is not None and getattr(knowledge_mod.kb(), "_ready", False):
             ui.log_event(
                 "[cyan]Knowledge Base[/cyan] ChromaDB ready — facts and patterns will be saved"
@@ -242,15 +284,34 @@ async def run_firm(
         ui.log_event(f"[red]System[/red] survey failed ({exc}), using defaults")
 
     current_task = task
+    pending_initial_state = _build_resume_state(resume_payload, cwd, ws_scan) if resume_payload else None
+    skip_blackboard_reset_once = bool(resume_payload)
+    if resume_payload:
+        current_task = pending_initial_state.get("task", task)
+        ui.log_event(
+            f"[bold yellow]Resume[/bold yellow] loaded run {resume_payload.get('run_id', '')} "
+            f"· phase {resume_payload.get('current_phase', 1)} "
+            f"· entrypoint {resume_payload.get('resume_entrypoint', 'manager_plan')}"
+        )
 
     try:
         while True:
-            blackboard.reset()
+            if skip_blackboard_reset_once:
+                skip_blackboard_reset_once = False
+            else:
+                blackboard.reset()
 
             final_state = None
+            state_input = pending_initial_state or _make_initial_state(current_task, cwd, ws_scan)
+            pending_initial_state = None
+            if not state_input.get("run_id"):
+                meta = resume_state.start_run(state_input)
+                state_input["run_id"] = meta["run_id"]
+                state_input["task_key"] = meta["task_key"]
+                state_input["run_status"] = "RUNNING"
             try:
                 final_state = await GRAPH.ainvoke(
-                    _make_initial_state(current_task, cwd, ws_scan)
+                    state_input
                 )
                 tier = final_state.get("tier", "BUILD")
 
@@ -264,7 +325,19 @@ async def run_firm(
                     _append_results(final_state, cwd)
                 # DIRECT / CONSULT: graph already updated the manager panel
 
+            except asyncio.CancelledError:
+                resume_state.mark_interrupted(
+                    cwd,
+                    state_input.get("run_id", ""),
+                    "Run interrupted before completion.",
+                )
+                raise
             except Exception as exc:
+                resume_state.mark_interrupted(
+                    cwd,
+                    state_input.get("run_id", ""),
+                    f"Top-level exception: {exc}",
+                )
                 ui.show_task_complete(f"ERROR: {exc}", is_error=True)
 
             # Wait for the next message from the input bar
@@ -300,6 +373,7 @@ async def _startup_and_run() -> None:
     initial_ctx = _build_initial_ctx_map()
 
     dialog = StartupDialog(initial_ctx=initial_ctx)
+    dialog._resume_lookup_callback = lambda task, ws: resume_state.find_resumable_run(task, str(ws))
     dialog.show()
 
     # ── Background survey ────────────────────────────────────────────────────
@@ -382,6 +456,14 @@ async def _startup_and_run() -> None:
     cwd              = dialog.workspace
     ctx_overrides    = dialog.context_lengths
     disabled_models  = dialog.disabled_models
+    resume_payload   = dialog.resume_candidate if dialog.resume_choice == "resume" else None
+
+    if dialog.resume_choice == "fresh" and dialog.resume_candidate:
+        resume_state.archive_run(
+            cwd,
+            dialog.resume_candidate.get("run_id", ""),
+            replacement_reason="START_FRESH_REPLACED",
+        )
 
     # Cancel ongoing scan (firm will re-scan if no prefetched result)
     if survey_task and not survey_task.done():
@@ -400,6 +482,7 @@ async def _startup_and_run() -> None:
         ctx_overrides=ctx_overrides,
         prefetched_survey=prefetched_survey,
         disabled_models=disabled_models,
+        resume_payload=resume_payload,
     )
     QApplication.quit()
 

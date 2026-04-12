@@ -47,7 +47,7 @@ def _parse_roles(raw: str, original: list[dict]) -> list[dict]:
     return original
 
 
-async def clarify(roles: list[dict], gate_feedback: str = "") -> list[dict]:
+async def clarify(roles: list[dict], gate_feedback: str = "", resume_brief: str = "") -> list[dict]:
     """
     Takes role specs from the Recruiter and sharpens task/output_format wording.
     When gate_feedback is provided (revision cycle), maps each specific Gate issue
@@ -59,6 +59,7 @@ async def clarify(roles: list[dict], gate_feedback: str = "") -> list[dict]:
         return roles
 
     roles_json = json.dumps(roles, indent=2)
+    resume_section = f"\n## Resume Brief\n{resume_brief}\n" if resume_brief else ""
     gate_section = (
         f"\n\n## Gate Rejection Feedback (revision cycle — inject fixes into relevant roles)\n"
         f"{gate_feedback}\n\n"
@@ -71,6 +72,7 @@ async def clarify(roles: list[dict], gate_feedback: str = "") -> list[dict]:
             "role": "user",
             "content": (
                 f"## Role Specs\n```json\n{roles_json}\n```\n"
+                f"{resume_section}"
                 f"{gate_section}\n\n"
                 "Sharpen the task and output_format fields to be specific and precise. "
                 "Return only the improved JSON array."

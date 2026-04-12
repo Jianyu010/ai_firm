@@ -107,8 +107,14 @@ async def respawn_failed(
     return None  # Recruiter couldn't produce a fix — escalate to Manager
 
 
-async def spawn(plan: str, phase: int = 1, allowed_models: list[dict] | None = None) -> list[dict]:
+async def spawn(
+    plan: str,
+    phase: int = 1,
+    allowed_models: list[dict] | None = None,
+    resume_brief: str = "",
+) -> list[dict]:
     """Read the plan and return role specs for the given phase."""
+    resume_section = f"## Resume Brief\n{resume_brief}\n\n" if resume_brief else ""
     model_section = (
         f"\n\n{format_for_recruiter(allowed_models)}"
         if allowed_models
@@ -119,6 +125,7 @@ async def spawn(plan: str, phase: int = 1, allowed_models: list[dict] | None = N
             "role": "user",
             "content": (
                 f"## Manager's Plan\n{plan}\n\n"
+                f"{resume_section}"
                 f"## Current Phase\nYou are staffing **Phase {phase}** only. "
                 f"Spawn workers only for the subtasks listed under Phase {phase}. "
                 f"Do not staff work from other phases."

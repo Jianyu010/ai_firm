@@ -10,6 +10,7 @@ from pathlib import Path
 
 _GITIGNORE_ENTRIES = [
     "database/",
+    ".aifirm/resume/",
     ".aifirm/logs/",
     "__pycache__/",
     "*.pyc",

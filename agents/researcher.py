@@ -124,13 +124,47 @@ async def research(task: str, plan: str, scenarios: str = "") -> str:
     )
 
     _fetched_urls: list[str] = []
+    tool_events: list[dict] = []
 
     async def _tracked_fetch(name: str, args: dict) -> str:
+        result = await _fetch(name, args)
         if name == "fetch_url":
             url = args.get("url", "")
             if url:
                 _fetched_urls.append(url)
-        return await _fetch(name, args)
+            lower = result.lower()
+            success = not (lower.startswith("fetch error:") or lower.startswith("error:") or "http 4" in lower or "http 5" in lower)
+            failure_mode = ""
+            if not success:
+                failure_mode = result.splitlines()[0][:240] if result else "fetch_url failed"
+            event = {
+                "task": task,
+                "phase": 0,
+                "role_id": "researcher",
+                "role_title": "Researcher",
+                "tool": "fetch_url",
+                "args": args,
+                "result_summary": result[:1500],
+                "success": success,
+                "failure_mode": failure_mode,
+                "files_created": [],
+                "context_note": "Researching external context before deliberation.",
+            }
+            tool_events.append(event)
+            firm_memory.append_tool_event(
+                task=task,
+                phase=0,
+                role_id="researcher",
+                role_title="Researcher",
+                tool="fetch_url",
+                args=args,
+                result_summary=event["result_summary"],
+                success=success,
+                failure_mode=failure_mode,
+                files_created=[],
+                context_note=event["context_note"],
+            )
+        return result
 
     result, _ = await chat_with_tools(
         get_model("researcher"),
@@ -143,6 +177,15 @@ async def research(task: str, plan: str, scenarios: str = "") -> str:
 
     # Workstream 6C: Store research outputs in the KB
     if result:
+        experiences = firm_memory.distill_tool_events(
+            tool_events,
+            task=task,
+            phase=0,
+            role_id="researcher",
+            role_title="Researcher",
+        )
+        for exp in experiences:
+            firm_memory.append_tool_experience(**exp)
         try:
             kb = knowledge_mod.kb()
             if getattr(kb, "_ready", False):

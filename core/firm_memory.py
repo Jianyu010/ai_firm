@@ -15,10 +15,18 @@ Two storage tiers:
 """
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from core.paths import DATABASE_DIR
+
+try:
+    from core import mnemonic_bridge as _mnemo
+    _MNEMO_AVAILABLE = True
+except ImportError:
+    _MNEMO_AVAILABLE = False
 
 _WORKSPACE: Path | None = None
 
@@ -116,6 +124,10 @@ def _firm_defaults() -> list[tuple[Path, str]]:
                 "| Timestamp | Task | Phase | Event Type | Description | Resolution |\n"
                 "|-----------|------|-------|------------|-------------|------------|\n"
             ),
+        ),
+        (
+            d / "tool_memory.md",
+            "# Tool Memory\n\n",
         ),
     ]
 
@@ -510,6 +522,319 @@ def read_history_trend(n: int = 20) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Tool Memory — raw workspace telemetry + distilled global guidance
+# ---------------------------------------------------------------------------
+
+def append_tool_event(
+    *,
+    task: str,
+    phase: int,
+    role_id: str,
+    role_title: str,
+    tool: str,
+    args: dict,
+    result_summary: str,
+    success: bool,
+    failure_mode: str = "",
+    files_created: list[str] | None = None,
+    context_note: str = "",
+) -> None:
+    """Append one raw tool event to <workspace>/.aifirm/tool_usage_log.jsonl."""
+    event = {
+        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "task": task,
+        "phase": phase,
+        "role_id": role_id,
+        "role_title": role_title,
+        "tool": tool,
+        "args": args,
+        "result_summary": result_summary[:1500],
+        "success": bool(success),
+        "failure_mode": failure_mode[:240],
+        "files_created": list(files_created or []),
+        "context_note": context_note[:240],
+    }
+    p = _dir() / "tool_usage_log.jsonl"
+    with p.open("a") as f:
+        f.write(json.dumps(event, ensure_ascii=True) + "\n")
+
+
+def append_tool_experience(
+    *,
+    tool: str,
+    task_context: str,
+    phase: int,
+    why_used: str,
+    what_happened: str,
+    nuance: str,
+    next_time_guidance: str,
+    what_not_to_do: str,
+    tags: list[str],
+) -> None:
+    """Append one distilled tool experience to database/tool_memory.md."""
+    p = _firm_dir() / "tool_memory.md"
+    existing = p.read_text() if p.exists() else "# Tool Memory\n\n"
+    dedupe_key = f"Tool: {tool}\nNuance: {nuance}\nNext Time: {next_time_guidance}"
+    if dedupe_key in existing:
+        return
+
+    tag_str = " ".join(f"#{t}" for t in tags) if tags else "#general"
+    date_str = datetime.now().strftime("%Y-%m-%d")
+    entry = (
+        f"\n---\n"
+        f"## [{date_str}] Tool: {tool}\n"
+        f"Task Context: {task_context[:140]}\n"
+        f"Phase: {phase}\n"
+        f"Why Used: {why_used[:240]}\n"
+        f"What Happened: {what_happened[:300]}\n"
+        f"Nuance: {nuance[:260]}\n"
+        f"Next Time: {next_time_guidance[:260]}\n"
+        f"What Not To Do: {what_not_to_do[:220]}\n"
+        f"Tags: {tag_str}\n"
+        f"---\n"
+    )
+    with p.open("a") as f:
+        f.write(entry)
+
+    if _MNEMO_AVAILABLE:
+        try:
+            if _mnemo.is_mnemonic_os_available():
+                exp = dict(
+                    tool=tool, task_context=task_context, phase=phase, why_used=why_used,
+                    what_happened=what_happened, nuance=nuance,
+                    next_time_guidance=next_time_guidance, what_not_to_do=what_not_to_do,
+                    tags=tags,
+                )
+                content = _mnemo.format_experience_as_session(exp)
+                slug = re.sub(r"[^a-z0-9]+", "-", tool.lower())[:40].strip("-")
+                _mnemo.ingest_mnemonic_session(
+                    "ai_firm", f"tool-exp-{slug}", content, tags=list(tags) + ["tool-memory"]
+                )
+        except Exception:
+            pass
+
+
+def _parse_tool_memory_entries() -> list[dict[str, Any]]:
+    p = _firm_dir() / "tool_memory.md"
+    if not p.exists():
+        return []
+    content = p.read_text()
+    chunks = [
+        chunk.strip()
+        for chunk in re.split(r"\n---\n", content)
+        if chunk.strip() and "Tool:" in chunk
+    ]
+    entries: list[dict[str, Any]] = []
+    for chunk in chunks:
+        def _field(name: str) -> str:
+            match = re.search(rf"^{re.escape(name)}:\s*(.+)$", chunk, re.MULTILINE)
+            return match.group(1).strip() if match else ""
+
+        header_match = re.search(r"^## \[[^\]]+\] Tool:\s*(.+)$", chunk, re.MULTILINE)
+        tool_name = header_match.group(1).strip() if header_match else ""
+
+        tags_line = _field("Tags")
+        entries.append(
+            {
+                "tool": tool_name,
+                "task_context": _field("Task Context"),
+                "phase": _field("Phase"),
+                "why_used": _field("Why Used"),
+                "what_happened": _field("What Happened"),
+                "nuance": _field("Nuance"),
+                "next_time": _field("Next Time"),
+                "what_not_to_do": _field("What Not To Do"),
+                "tags": [t.lstrip("#") for t in tags_line.split() if t.startswith("#")],
+                "raw": chunk,
+            }
+        )
+    return entries
+
+
+def read_relevant_tool_experiences(
+    task: str,
+    tools: list[str] | None = None,
+    role_hint: str = "",
+    limit: int = 5,
+) -> str:
+    """Return a compact prompt-ready block of relevant prior tool experiences."""
+    entries = _parse_tool_memory_entries()
+    if not entries:
+        return ""
+
+    task_words = set(re.findall(r"\b[a-z]{3,}\b", task.lower()))
+    hint_words = set(re.findall(r"\b[a-z]{3,}\b", role_hint.lower()))
+    tools_set = {t.lower() for t in (tools or [])}
+    scored: list[tuple[int, dict[str, Any]]] = []
+
+    for entry in entries:
+        score = 0
+        tool_name = entry.get("tool", "").lower()
+        hay = " ".join(
+            [
+                entry.get("task_context", ""),
+                entry.get("why_used", ""),
+                entry.get("what_happened", ""),
+                entry.get("nuance", ""),
+                entry.get("next_time", ""),
+                " ".join(entry.get("tags", [])),
+            ]
+        ).lower()
+        if tools_set and tool_name in tools_set:
+            score += 4
+        overlap = len(task_words & set(re.findall(r"\b[a-z]{3,}\b", hay)))
+        score += min(overlap, 4)
+        if hint_words and hint_words & set(re.findall(r"\b[a-z]{3,}\b", hay)):
+            score += 2
+        if score > 0:
+            scored.append((score, entry))
+
+    # Supplement with MnemonicOS hits (optional — degrades gracefully)
+    mnemonic_bullets: list[str] = []
+    if _MNEMO_AVAILABLE:
+        try:
+            if _mnemo.is_mnemonic_os_available():
+                query = f"{task} {' '.join(tools or [])} {role_hint}".strip()
+                hits = _mnemo.query_mnemonic_os(query, top_k=3)
+                for hit in hits:
+                    t = hit.get("type", "")
+                    title = hit.get("title", "")
+                    excerpt = hit.get("excerpt", hit.get("summary", ""))
+                    if title and t in {"procedure", "incident", "source"}:
+                        mnemonic_bullets.append(
+                            f"- [MnemonicOS/{t}] {title}: {str(excerpt)[:120]}"
+                        )
+        except Exception:
+            pass
+
+    if not scored and not mnemonic_bullets:
+        return ""
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    lines = ["## Relevant past tool experiences"]
+    for _, entry in scored[:limit]:
+        tool = entry.get("tool", "tool")
+        nuance = entry.get("nuance", "")
+        next_time = entry.get("next_time", "")
+        lines.append(f"- `{tool}`: {nuance or entry.get('what_happened', '')[:120]}")
+        if next_time:
+            lines.append(f"  Next: {next_time}")
+    lines.extend(mnemonic_bullets)
+    return "\n".join(lines)
+
+
+def distill_tool_events(
+    events: list[dict[str, Any]],
+    task: str,
+    phase: int,
+    role_id: str,
+    role_title: str,
+) -> list[dict[str, Any]]:
+    """Convert raw tool telemetry into high-signal reusable experience candidates."""
+    experiences: list[dict[str, Any]] = []
+    if not events:
+        return experiences
+
+    tags = sorted(set(_extract_tags(task) + [e.get("tool", "") for e in events if e.get("tool")]))
+    task_context = f"{role_title} on task: {task[:100]}"
+
+    for idx, event in enumerate(events):
+        tool = event.get("tool", "")
+        result = event.get("result_summary", "")
+        success = bool(event.get("success", False))
+        failure_mode = event.get("failure_mode", "")
+        args = event.get("args", {})
+
+        if not success:
+            guidance = "Inspect workspace state first and prefer a narrower precursor tool call before retrying."
+            avoid = f"Do not repeat the same `{tool}` call unchanged after this failure."
+            if tool == "shell" and any(x in result.lower() for x in ("no such file", "not found", "cannot access")):
+                guidance = "Use `list_files` or `read_file` first to confirm the target path before invoking `shell`."
+                avoid = "Do not assume files or directories exist before checking the workspace."
+            elif tool == "run_python" and any(x in result.lower() for x in ("modulenotfounderror", "importerror", "nameerror")):
+                guidance = "Use `read_file` and `list_files` before `run_python` to verify imports and module paths."
+                avoid = "Do not jump straight to execution when imports or module layout are uncertain."
+            experiences.append(
+                {
+                    "tool": tool,
+                    "task_context": task_context,
+                    "phase": phase,
+                    "why_used": event.get("context_note", "") or f"{role_id} needed {tool} during execution.",
+                    "what_happened": result[:260] or failure_mode,
+                    "nuance": failure_mode or f"`{tool}` failed in a reusable way.",
+                    "next_time_guidance": guidance,
+                    "what_not_to_do": avoid,
+                    "tags": tags,
+                }
+            )
+            continue
+
+        if tool == "fetch_url" and any(token in result.lower() for token in ("<html", "<script", "</div>", "</html>")):
+            experiences.append(
+                {
+                    "tool": tool,
+                    "task_context": task_context,
+                    "phase": phase,
+                    "why_used": event.get("context_note", "") or f"{role_id} needed external web context.",
+                    "what_happened": result[:260],
+                    "nuance": "Static fetches can return markup-heavy pages where the useful text is buried in HTML.",
+                    "next_time_guidance": "Prefer direct documentation or content pages over generic landing pages and search portals.",
+                    "what_not_to_do": "Do not assume `fetch_url` output is clean prose when the target is a JS-heavy or generic HTML page.",
+                    "tags": tags,
+                }
+            )
+
+        if tool == "run_python":
+            previous_tools = [e.get("tool", "") for e in events[max(0, idx - 2):idx]]
+            if "write_file" in previous_tools:
+                experiences.append(
+                    {
+                        "tool": tool,
+                        "task_context": task_context,
+                        "phase": phase,
+                        "why_used": "A file had just been written and needed verification.",
+                        "what_happened": result[:220],
+                        "nuance": "`run_python` is a strong immediate verification step after `write_file` for Python deliverables.",
+                        "next_time_guidance": "After writing Python code, prefer `run_python` as the first verification tool before broader shell-based checks.",
+                        "what_not_to_do": "Do not skip direct execution verification after writing a new Python module.",
+                        "tags": tags,
+                    }
+                )
+
+        if tool == "write_file":
+            previous_tools = [e.get("tool", "") for e in events[:idx]]
+            if "read_file" in previous_tools:
+                experiences.append(
+                    {
+                        "tool": "read_file+write_file",
+                        "task_context": task_context,
+                        "phase": phase,
+                        "why_used": "The worker inspected existing code before modifying it.",
+                        "what_happened": f"`read_file` preceded `write_file`; written files: {', '.join(event.get('files_created', [])) or '(none recorded)'}",
+                        "nuance": "Reading existing files before rewriting them is a reusable safe-edit pattern.",
+                        "next_time_guidance": "When modifying an existing project, prefer `read_file` before `write_file` so edits stay anchored to real code.",
+                        "what_not_to_do": "Do not overwrite existing source blindly without reading it first.",
+                        "tags": tags,
+                    }
+                )
+
+    # Deduplicate by core guidance so repeated signals from one run do not spam memory.
+    unique: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for item in experiences:
+        key = (
+            item.get("tool", ""),
+            item.get("nuance", ""),
+            item.get("next_time_guidance", ""),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(item)
+    return unique
+
+
+# ---------------------------------------------------------------------------
 # Firm Memory (cross-run log) — stored globally in database/
 # ---------------------------------------------------------------------------
 
@@ -550,6 +875,17 @@ def append_firm_memory(
     with p.open("a") as f:
         f.write(entry)
 
+    if _MNEMO_AVAILABLE:
+        try:
+            if _mnemo.is_mnemonic_os_available():
+                content = _mnemo.format_firm_memory_as_session(task_title, outcome, learnings, tags)
+                slug = re.sub(r"[^a-z0-9]+", "-", task_title.lower())[:40].strip("-")
+                _mnemo.ingest_mnemonic_session(
+                    "ai_firm", f"firm-mem-{slug}", content, tags=list(tags) + ["firm-memory"]
+                )
+        except Exception:
+            pass
+
 
 # ---------------------------------------------------------------------------
 # Pattern Library — stored globally in database/
@@ -579,6 +915,18 @@ def append_pattern(section: str, pattern: str) -> None:
         content += f"\n{header}\n- {pattern}\n"
     p.write_text(content)
 
+    if _MNEMO_AVAILABLE:
+        try:
+            if _mnemo.is_mnemonic_os_available():
+                session_content = _mnemo.format_pattern_as_session(section, pattern)
+                slug = re.sub(r"[^a-z0-9]+", "-", section.lower())[:40].strip("-")
+                _mnemo.ingest_mnemonic_session(
+                    "ai_firm", f"pattern-{slug}", session_content,
+                    tags=["pattern-library", section.lower()[:30]]
+                )
+        except Exception:
+            pass
+
 
 # ---------------------------------------------------------------------------
 # Outcome Boards — stored globally in database/
@@ -599,6 +947,20 @@ def append_board_row(
     row = f"| {date_str} | {task[:40]} | {phase} | {what[:60]} | {recovery[:40]} | {tags} |\n"
     with p.open("a") as f:
         f.write(row)
+
+    if _MNEMO_AVAILABLE:
+        try:
+            if _mnemo.is_mnemonic_os_available():
+                session_content = _mnemo.format_board_row_as_session(
+                    board, task, phase, what, recovery, tags
+                )
+                slug = re.sub(r"[^a-z0-9]+", "-", task.lower())[:30].strip("-")
+                _mnemo.ingest_mnemonic_session(
+                    "ai_firm", f"{board}-{slug}", session_content,
+                    tags=[board, "outcome-board"]
+                )
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------

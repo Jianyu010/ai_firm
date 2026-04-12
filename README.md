@@ -1,18 +1,21 @@
-# AI Firm — Architecture Reference
+# AI Firm — Agent Orchestration System
 
-A locally-hosted multi-agent orchestration system that plans, builds, reviews, and delivers software projects autonomously. Runs entirely via [Ollama](https://ollama.ai) — no cloud API keys required.
+AI Firm is a local-first agent orchestration system that runs like a software company: it plans work, hires and fires specialist agents dynamically, allocates models based on real hardware limits, reviews execution through multiple gates, and keeps memory across runs. Everything runs on local models through [Ollama](https://ollama.ai), so the system is designed around practical orchestration, resource elasticity, and long-lived project state rather than single-shot prompting.
+
+What makes it unique is the combination of firm-like operating structure and systems behavior. It does not just call “an agent”; it routes work into different modes, surveys installed models, decides which ones can stay resident concurrently, swaps heavier models on demand, staffs only the roles needed for the current phase, and uses deliberation, rejection, verification, and resume checkpoints to keep small and mid-sized local models coordinated. In short: AI Firm is trying to behave less like one chatbot and more like a compact local organization.
 
 ---
 
 ## Key Features
 
-- **Firm-like orchestration model** — Tasks flow through a structured pipeline of specialized roles: Manager (planning), Scenario Explorer, Product Champion (research), Deliberation Chamber (pre-mortem debate), Rejector (plan gating), Recruiter, and parallel Workers. Each role maps to the best available local model.
-- **Task-oriented automatic model assignment** — At startup, a hardware survey detects all installed Ollama models. A router assigns each agent role (planning, coding, routing, summarization) to the most capable model that fits in available RAM, with no manual configuration needed.
-- **Optimized for limited RAM / VRAM** — KV-cache sizes are capped per model to keep concurrent model loading predictable. Smaller models (8B) handle routing and summarization; larger models (70B+) are reserved for planning and deliberation. Workers run sequentially by default to avoid OOM on consumer hardware.
-- **Persistent knowledge base** — Research findings and phase-level success/failure patterns are stored in a ChromaDB vector store (with an Obsidian-compatible markdown vault as a sidecar). Relevant past knowledge is injected into the Manager's planning prompt on each new task.
-- **Live directive injection** — While a BUILD task is running, free-text directives typed into the input bar are appended to `task_memory.md` and consumed by the Manager at its next natural invocation — no interruption of running workers.
-- **Git integration** — Phases are committed automatically (`feat(phase-N): ...`) and pushed to a configured remote. A non-blocking UI banner prompts for a GitHub URL if no remote is found.
-- **GUI + CLI** — Ships as a native macOS `.app` bundle (PySide6 / QAsync) or runs headlessly from the terminal. The GUI surfaces per-agent panels, live tool-call traces, and a task-finished banner.
+- **Firm-mode execution** — Tasks move through routing, planning, chamber review, rejection, staffing, execution, verification, and summarization instead of a single monolithic prompt.
+- **Dynamic hiring and firing** — Workers are recruited per phase, dismissed when their phase is done, and replaced or revised when verification fails.
+- **Hardware-aware elasticity** — Startup surveys installed models and available RAM, then marks models as concurrent or on-demand so the runtime can scale ambition to the machine it is actually on.
+- **Mode-aware behavior** — DIRECT, CONSULT, QUICK, and BUILD take different execution paths, so a one-shot operational task does not have to look like a full product build.
+- **Persistent local memory** — The firm keeps cross-run memory, task memory, trend tracking, tool-experience memory, and a local semantic knowledge base, then injects relevant history back into planning.
+- **Interrupt-aware resume chain** — Interrupted runs can now resume from stable checkpoints instead of always restarting from a blank run.
+- **Live operator steering** — During BUILD execution, new user directives can be injected without tearing down the active run.
+- **Local-first deployment** — Runs on local Ollama models, keeps its database in-repo, and does not require cloud API keys.
 
 ---
 
@@ -97,6 +100,9 @@ router
     │                  │ recommendation shown in Manager panel → END
     │                  (user replies naturally; "build it" re-enters as BUILD)
     │
+    ├─ QUICK ───→ quick_action → quick_verify → quick_phase_summarize → summarize → END
+    │               (one-shot operational lane; no full planning chamber)
+    │
     └─ BUILD ──→ manager_plan    ← reads firm_memory, history_trend, KB; writes constitution,
                     │               task_memory, grand_plan (chief model only); git check
                     │
@@ -133,7 +139,7 @@ router
                               │                injects [DRIFT CORRECTION] at retry_count ≥ 3
              ┌────────────────┼────────────────┬──────────────────┐
          APPROVED         PHASE_COMPLETE    NEEDS_REVISION      FAILED
-             │                 │            (cap: 15 revisions)    │
+             │                 │             (cap: 5 revisions)    │
          phase_review     phase_review     manager_plan_revision  recruiter_spawn
              │ OK               │ OK                              (respawn phase)
            cleanup           cleanup
@@ -163,7 +169,7 @@ router
 **Key routing rules:**
 - `explore_and_research` only runs on the *initial* plan. Revisions skip straight to `rejector_plan`.
 - `gate → advance_phase` only fires when the Manager declares `[PHASE_COMPLETE]` (milestone met, more phases remain).
-- `revision_count` caps at 15 per phase; at cap → force `summarize`.
+- `revision_count` caps at 5 per phase; at cap → force `summarize`.
 - `rejector_plan_count` drives pressure escalation: after 2+ challenges, Rejector's threshold lowers.
 - `advance_phase` resets `revision_count` and `obstacle_retry_count` to 0 so each phase gets a fresh budget.
 - `phase_summarize_node` is a zero-LLM node — no model call, pure data harvest from existing state.
@@ -214,260 +220,37 @@ All nodes read from and write to a shared `FirmState` TypedDict (LangGraph):
 ## Agents
 
 ### Router
-**File:** `agents/router.py`
-**Model:** dynamically assigned (smallest available tier)
-
-First node in every run. Classifies the task into one of three tiers using 6 few-shot examples and max 20 output tokens.
-
-| Tier | Meaning | Next node |
-|---|---|---|
-| `DIRECT` | Knowledge question, definition, explanation — no project work | Answer inline, then END |
-| `CONSULT` | Design advice, project review, "should I" question | `consult_node` |
-| `BUILD` | Create or modify files, implement a feature | `manager_plan` |
-
-Defaults to `BUILD` if the response is unparseable.
-
----
+The Router is the traffic controller for the whole firm. It decides whether a request is a direct question, a consulting-style advisory task, a quick operational action, or a full build. That first classification keeps the system from paying full planning cost on tasks that should be answered or executed quickly.
 
 ### Consult
-**File:** `agents/consult.py`
-**Model:** dynamically assigned (tier-2/3 model)
-
-Single-pass assessment for `CONSULT` tasks. Produces a structured recommendation displayed in the Manager panel:
-
-```
-## Assessment
-## Suggestion
-## Continue to full build?
-```
-
-After the recommendation appears the graph ends and the conversation loop re-enables the input bar. The user can ask a follow-up question (stays in CONSULT/DIRECT flow) or say something like *"go ahead and build it"* which the Router will classify as BUILD and route to the full pipeline.
-
----
+The Consult path handles recommendation-only work. Instead of building immediately, it produces an assessment, a suggestion, and a clear indication of whether the task should escalate into BUILD. This lets AI Firm act like a technical advisor when implementation is not yet the right next step.
 
 ### Manager
-**File:** `agents/manager.py`
-**Model:** `llama3.3:70b`
-**Prompt:** `prompts/manager.md`
+The Manager is the central orchestrator and the closest thing AI Firm has to an operating executive. It writes the initial plan, refines it after chamber review, handles revision cycles, reviews phase outcomes at the gate, and writes the final README. On resumed runs, the Manager is expected to honor the locked prior plan unless the saved resume context proves that plan is no longer valid.
 
-The central orchestrator. Writes plans, refines them after deliberation, reviews phase outputs, and writes the final README.
+### Scenario Explorer + Research
+These two planning aides run in parallel before deliberation. Scenario Explorer generates alternative solution paths so the chamber has real options to compare, while Research looks outward for relevant external context and writes useful findings into the local knowledge base. Together they make planning broader and less myopic than a single-manager pass.
 
-**Functions:**
-- `plan(task, workspace_scan, firm_context)` — Initial plan. Receives last 10 `firm_memory.md` entries, last 20 `history_trend.md` rows, and up to 800 tokens of relevant KB context as `firm_context`. Also receives any `[PENDING]` user directives prepended before the prompt. Declares `Mode: SCRATCH` or `Mode: INCREMENTAL`, writes `### Requirements` section, splits work into `### Phases` with testable `[milestone: ...]` markers and `### Success Criteria`. After this call, `manager_plan_node` writes `task_constitution.md`, `task_memory.md`, and (if chief model) `grand_plan.md`. Calls `mark_directives_processed()` after the LLM responds.
-- `refine(task, plan, deliberation, exploration_report)` — Incorporates `PRODUCT CONSENSUS:` and `TECH CONSENSUS:` from chamber transcript into the plan.
-- `replan(task, revision_feedback)` — Produces a revised plan addressing gate feedback or Rejector concerns. Injects pending user directives. Also called by `manager_refocus_node` for single-pass drift correction.
-- `review(plan, worker_results, verification_report, current_phase)` — Gate review. Sees actual file contents + syntax/execution checks. Injects pending user directives. Outputs one of: `[PHASE_COMPLETE]`, `[APPROVED]`, `[NEEDS_REVISION]`, `[FAILED]`.
-- `write_readme(task, plan, all_worker_results)` — Generates a user-facing `README.md` after final approval.
-
-All Manager calls have the Task Constitution prepended to the system prompt via `_with_constitution()`.
-
-**Plan format:**
-```
-## Plan: <short name>
-### Requirements
-- <inferred requirement>
-### Goal
-<one sentence>
-### Phases
-#### Phase 1: <name> [milestone: <testable condition>]
-- <subtask> — needs: coder | analyst | visual
-### Success Criteria
-- <overall done condition>
-### Notes
-<tech stack, edge cases, constraints>
-```
-
----
-
-### Scenario Explorer + Research (parallel)
-**Files:** `agents/scenario_explorer.py`, `agents/researcher.py`
-**Node:** `explore_and_research_node` (single parallel node in graph)
-
-Both run concurrently via `asyncio.gather()` before deliberation opens.
-
-- **Scenario Explorer** (`llama3.3:70b`, prompt: `scenario_explorer.md`) — Generates 3 alternative design approaches (A/B/C) as seeds for the chamber.
-- **Product Champion Research** (`llama3.3:70b`) — Fetches competitor and similar-product pages (up to 10 URL fetches) and returns a research report injected into every chamber round. After each run, the first fetched URL + summary is stored as a **fact** in the ChromaDB knowledge base via `kb().add_fact()`.
-
-Running both in parallel saves the sequential cost of waiting for exploration before research can start.
-
----
-
-### Deliberation Chamber (Product Champion + Technical Perfectionist)
-**File:** `agents/assistant_managers.py`
-**Prompts:** `prompts/product_champion.md`, `prompts/tech_perfectionist.md`
-
-Two assistant managers debate the Manager's plan using a **pre-mortem structure**. Both agents run in parallel each round via `asyncio.gather()`. Runs until both output their consensus label in the same round, or up to 8 rounds (round 7 sets `force_final` to guarantee convergence).
-
-| Agent | Model | Focus |
-|---|---|---|
-| Product Champion | `llama3.3:70b` | UX, completeness, user delight, distribution |
-| Technical Perfectionist | `qwen2.5-coder:32b` | Edge cases, platform compatibility, error handling, correctness |
-
-**Round structure:**
-- **Round 1** — Pre-mortem: each agent assumes the plan fails and explains *specifically* why from their perspective (product vs. technical). Forces concrete failure-mode identification rather than vague critique.
-- **Rounds 2+** — Each agent proposes a concrete revision addressing the failure modes. When ready to converge, outputs `PRODUCT CONSENSUS: <revision>` / `TECH CONSENSUS: <revision>`.
-- **Convergence** — Chamber closes when both labels appear in the same round.
-- The Manager receives the full transcript and uses it to refine the plan.
-
----
+### Deliberation Chamber
+The chamber is a structured internal debate between product-facing and technical perfectionist viewpoints. Its job is not to build anything directly, but to stress-test the Manager’s plan, surface hidden requirements, and force tradeoffs into the open before execution begins. This is one of the project’s most “firm-like” behaviors.
 
 ### Rejector
-**File:** `agents/rejector.py`
-**Model:** `qwen2.5-coder:32b`
-**Prompt:** `prompts/rejector.md`
-
-Reviews the Manager's plan before any workers are spawned.
-
-**Structural fast-pass:** Before calling the LLM, checks for required plan markers:
-```python
-["### Phases", "[milestone:", "### Success Criteria", "### Requirements"]
-```
-If all markers are present **and** this is the first review attempt (`challenge_count == 0`), the plan is approved immediately without an LLM call. Logged as `[STRUCTURAL_FAST_PASS]` in `rejector.log`.
-
-**LLM checks (when fast-pass doesn't apply):**
-1. Does the plan have a `### Requirements` section? → If not: `[REJECT]`
-2. Are requirements appropriate for the deliverable type? → Missing items: `[REJECT]`
-3. Are success criteria specific and verifiable? → Vague criteria: `[MODIFY]`
-4. Is scope appropriate? → Over-/under-engineered: `[MODIFY]` or `[REJECT]`
-
-**Pressure escalation:** After 2 rejections, a "critical flaws only" note is appended. After 4+, Rejector is told to approve unless output would be completely broken.
-
-**Output:** `(decision, feedback)` where decision is `"APPROVED"`, `"MODIFY"`, or `"REJECT"`.
-
-The Task Constitution is prepended to the Rejector's system prompt on every call so it reviews plans against the original objective, not an evolved interpretation of it.
-
----
+The Rejector is the pre-execution gatekeeper. It challenges plans that are structurally weak, under-specified, or mis-scoped, and it applies increasing pressure to avoid endless replanning loops. The Rejector exists so the firm can say “this is not ready yet” before wasting execution budget on a bad plan.
 
 ### Recruiter
-**File:** `agents/recruiter.py`
-**Model:** `llama3.3:70b`
-**Prompt:** `prompts/recruiter.md`
-
-Reads the plan and produces a JSON array of role specs for the **current phase only**.
-
-**Role spec schema:**
-```json
-{
-  "role_id": "snake_case_id",
-  "title": "Human Readable Title",
-  "backstory": "You are a [specific expertise]. [2–3 personality sentences.]",
-  "model": "qwen2.5-coder:32b",
-  "task": "Precise description of what to produce for this specific project.",
-  "output_format": "Exact deliverable spec — which files to write, what format.",
-  "receives_from": null
-}
-```
-
-**Model selection:** The Recruiter receives all installed models split into two groups:
-- **Concurrent** — fit alongside the Manager in RAM; no swap delay; preferred for parallel workers.
-- **On-demand** — larger models that may briefly swap out the Manager; used when their strengths clearly justify it.
-
-The Recruiter chooses freely from both groups based on task fit. A final guard in `recruiter_spawn_node` overrides any non-tool-capable (e.g. vision-only) or hallucinated model name to the `detail_technician` fallback.
-
-**Role count discipline:** 1–2 roles for simple tasks, 3 for multi-file projects, 4 only for explicitly multi-component tasks.
-
----
-
-### Worker
-**File:** `agents/worker.py`
-**Model:** Per role spec
-
-Workers execute their task via a **tool-calling agent loop**.
-
-**Available tools:**
-
-| Tool | Purpose |
-|---|---|
-| `write_file(path, content)` | Create or overwrite a file in the workspace |
-| `read_file(path)` | Read an existing workspace file |
-| `list_files()` | List all non-`.aifirm` files in workspace |
-| `run_python(code, timeout=30)` | Execute a Python snippet in workspace directory |
-| `shell(command, timeout=30)` | Run any shell command in workspace directory |
-| `fetch_url(url, max_chars=8000)` | HTTP GET and return response text |
-
-**Tool-calling loop:** Send → model responds with tool calls → execute → append result → repeat until final text response. Max 20 iterations. Handles both structured `tool_calls` (native Ollama) and JSON-in-content fallback (`qwen2.5-coder:32b`).
-
-**Meta-path redirect:** The `write_file` tool silently redirects bare filenames to `meta/` subdirectories. No agent prompt changes are needed:
-- `test_*.py`, `*_test.py` → `meta/tests/`
-- `*_results.md`, `*_report.md`, `test_output*.md` → `meta/test_results/`
-- `gate_report*`, `phase_report*`, `summary*.md` → `meta/reports/`
-- `gate_feedback.json`, `plan.json`, `*_state.json`, `*feedback*.json` → `meta/jsons/`
-
-Paths that already include a subdirectory component are written exactly as specified.
-
-The Task Constitution is prepended to every worker's system prompt so workers know the overall objective, hard constraints, and scope boundaries while executing their subtask.
-
----
+The Recruiter converts the current phase of the plan into concrete worker roles. It chooses how many workers are needed, what each one should own, and which installed model best fits each role, taking hardware constraints and tool capability into account. In practice, this is where AI Firm’s dynamic hiring and hardware-aware elasticity become visible.
 
 ### Secretary
-**File:** `agents/secretary.py`
-**Model:** `qwen2.5-coder:32b`
-**Prompt:** `prompts/secretary.md`
+The Secretary is a clarifier rather than a decision-maker. It rewrites role briefs so workers get sharp, concrete instructions, and on revision cycles it maps gate complaints back onto the roles that must fix them. That keeps the execution layer precise without adding another heavyweight approval step.
 
-Runs between `recruiter_spawn` and `workers`. Sharpens role spec wording — no veto, no restructuring, single pass. Non-blocking (falls back to original roles on parse failure).
+### Workers
+Workers are the production staff. They use file, shell, Python, and fetch tools to create artifacts, inspect the workspace, run checks, and complete the actual implementation work. Their prompts include constitution constraints, gate feedback, verification failures, and resume context so they behave like contributors continuing a project rather than isolated one-shot coders.
 
----
-
-### Verify Node
-**File:** `core/graph.py` (`verify_node`)
-
-Runs automatically after workers complete, before gate review. For each `.py` file: `ast.parse()` syntax check + run with 5s timeout. Passes real file contents and check results to `manager.review()`.
-
----
-
-### Phase Summarize Node
-**File:** `core/graph.py` (`phase_summarize_node`)
-
-**Zero-LLM node** — no model call. Runs after every `advance_phase_node` before `drift_detector`. Harvests phase outcome data from existing state fields and writes to memory.
-
-What it does:
-1. Derives phase name, what was done (from worker titles), and good practice string from state
-2. Calls `firm_memory.append_phase_history()` — writes to `## Phase History` in `task_memory.md`
-3. Calls `firm_memory.append_history_trend()` with `PHASE_SUCCESS` or `PHASE_FAILURE`
-4. On `PHASE_FAILURE`: calls `firm_memory.append_failure_log()` and checks for deadloop (3+ failures on same phase). If deadloop: writes `DEADLOOP_DETECTED` trend entry and sets `state["force_escalation"] = True`
-5. Appends a lightweight entry to `firm_memory.md` (phase-tagged)
-6. Clears `state["phase_just_completed"]` to False
-
----
-
-### Drift Detector
-**File:** `core/graph.py` (`drift_detector_node`)
-**Model:** `llama3.1:8b`
-
-Runs after every `phase_summarize`, before `phase_pivot`. Checks whether the proposed next phase directly advances the task's primary objective as stated in the Task Constitution.
-
-- **Input:** Constitution primary objective + plan context for the upcoming phase
-- **Output:** `ON_TRACK` → continues to `phase_pivot` unchanged; `DRIFTING` → routes to `manager_refocus` with a one-sentence correction
-- Uses max ~80 tokens; intentionally lightweight (8B model, constrained prompt)
-
----
-
-### Manager Refocus
-**File:** `core/graph.py` (`manager_refocus_node`)
-**Model:** `llama3.3:70b`
-
-Single targeted Manager correction triggered when `drift_detector` returns `DRIFTING`. Not a full replanning cycle — injects the drift correction into `gate_feedback` and calls `manager.replan()` once. Routes directly to `recruiter_spawn` to resume execution without re-entering the deliberation chamber.
-
----
-
-### Phase Pivot Node
-**File:** `core/graph.py` (`phase_pivot_node`)
-**Model:** `llama3.3:70b`
-
-Runs after `drift_detector` confirms `ON_TRACK`. Asks whether what Phase N actually built changes the approach for Phase N+1. Outputs `[PROCEED]` or `[ADAPT: reason]`. 1 LLM call per phase transition.
-
----
+### Verifiers and Reviewers
+After workers finish, AI Firm runs multiple review layers: per-worker verification loops, file-level verification, Manager gate review, and chamber phase review. These layers are what turn the system from “agents producing output” into an orchestration system with quality control, escalation, and rework paths.
 
 ### Summarizer
-**File:** `agents/summarizer.py`
-**Model:** `llama3.1:8b`
-**Prompt:** `prompts/summarizer.md`
-
-Maintains the **Blackboard** (`.aifirm/blackboard.md`). Updated when accumulated events exceed `COMPRESS_THRESHOLD` (20). Also condenses verbose plans for display via `condense_plan()`.
-
-The summarizer prompt includes an `## Output Requirements` section enforcing specific, concrete phrasing:
-- **FAILURE entries** must name the exact function, file, and error — not a category label like "LOGIC error".
-- **SUCCESS entries** must name one concrete technique — not "code was correct".
+The Summarizer maintains the blackboard, condenses plans for display, and harvests outcomes into memory when phases or runs complete. It is the firm’s continuity layer: it keeps the state legible to future planning calls, updates trend history, and now works alongside the resume chain so interrupted work can restart with context instead of amnesia.
 
 At end of run (`summarize_node`), harvests to persistent firm memory:
 1. Appends a structured entry to `firm_memory.md` (outcome, phase count, rejector loops, key learnings, tags)
@@ -511,7 +294,7 @@ Unknown models default to 8 192.
 
 Persistent memory across runs. Initialised at startup via `firm_memory.init(workspace)`.
 
-**Global firm-level files** (`~/.aifirm/`):
+**Global firm-level files** (`database/` in this repo):
 
 | File | Purpose |
 |---|---|
@@ -570,7 +353,7 @@ All git operations are non-blocking to BUILD execution — failures are logged a
 
 ChromaDB + Obsidian vault for semantic recall across runs. Degrades gracefully if `chromadb` or `sentence-transformers` are not installed.
 
-**Storage** (`~/.aifirm/knowledge/`):
+**Storage** (`database/knowledge/`):
 - `chroma/` — ChromaDB persistent client (excluded from git)
 - `vault/` — Obsidian vault with folders: `Inbox/`, `Facts/`, `Patterns/`, `Tasks/`, `Firm/`, `Templates/`
 
@@ -691,7 +474,7 @@ AI_firm/
 ├── aifirm.spec                PyInstaller build spec (produces dist/AI Firm.app)
 ├── requirements.txt           Python dependencies (includes chromadb, sentence-transformers)
 ├── agents/
-│   ├── router.py              Task classifier (DIRECT / CONSULT / BUILD)
+│   ├── router.py              Task classifier (DIRECT / CONSULT / QUICK / BUILD)
 │   ├── consult.py             Single-pass assessment for CONSULT-tier tasks
 │   ├── manager.py             Plan, refine, review, write_readme; directive injection
 │   ├── assistant_managers.py  Chamber: pre-mortem deliberation + phase review
@@ -709,6 +492,7 @@ AI_firm/
 │   ├── blackboard.py          Shared state document I/O (per-run)
 │   ├── firm_memory.py         Persistent cross-run memory (constitution, task_memory,
 │   │                          grand_plan, history_trend, directives, phase history)
+│   ├── resume_state.py        Interrupted-run checkpoints, resume index, resume briefs
 │   ├── git_manager.py         Git integration (check, setup, phase commits, task-end commit)
 │   ├── knowledge.py           ChromaDB + Obsidian vault KB (facts, patterns, semantic query)
 │   ├── sandbox.py             Python code extraction + workspace exec (legacy)
@@ -738,7 +522,7 @@ AI Firm maintains two complementary memory systems:
 
 ### File-based memory
 
-**Global** (`~/.aifirm/`):
+**Global** (`database/`):
 - `firm_memory.md` — append-only cross-run log
 - `history_trend.md` — tabular event log with columns: Timestamp, Task, Phase, Event Type, Description, Resolution
 - `pattern_library.md` — known planning and code patterns (written only on failure/rejection)
@@ -748,17 +532,22 @@ AI Firm maintains two complementary memory systems:
 - `task_memory.md` — 7-section working memory: Task Snapshot, Live User Directives, Key Decisions Made, Phase History, Active Constraints, Unresolved Questions, Failure Log
 - `grand_plan.md` — strategic overview written once by the chief model; includes Escalation Log
 - `task_constitution.md` — immutable task contract
+- `tool_usage_log.jsonl` — raw per-run tool telemetry from workers and researcher
 
-### Obsidian + ChromaDB knowledge base (`~/.aifirm/knowledge/`)
+### Obsidian + ChromaDB knowledge base (`database/knowledge/`)
 
-Open **`~/.aifirm/knowledge/vault/`** as a vault in Obsidian to browse accumulated facts and patterns visually. The vault contains:
+Open **`database/knowledge/vault/`** as a vault in Obsidian to browse accumulated facts and patterns visually. The vault contains:
 - `Facts/` — notes from researcher URL fetches (source URL, task, tags, date in frontmatter)
 - `Patterns/` — notes from phase outcomes (pattern type, outcome, tags)
 - `Templates/` — `fact_template.md` and `pattern_template.md` with YAML frontmatter
 
-The ChromaDB semantic index at **`~/.aifirm/knowledge/chroma/`** is automatically excluded from git via `.gitignore`.
+The ChromaDB semantic index at **`database/knowledge/chroma/`** is automatically excluded from git via `.gitignore`.
 
 The Manager injects relevant KB entries at every initial planning call, capped at 800 tokens. The injection is skipped entirely if the KB is empty or `chromadb`/`sentence-transformers` are not installed.
+
+### Tool experience memory
+
+AI Firm also keeps a dedicated tool-experience layer. Raw tool calls are logged exactly in `.aifirm/tool_usage_log.jsonl`, while only high-signal lessons are promoted into `database/tool_memory.md`. Those distilled experiences are then injected back into planning and, when relevant, into worker execution prompts so the firm can improve how it chooses and sequences tools over time.
 
 ---
 
@@ -766,7 +555,7 @@ The Manager injects relevant KB entries at every initial planning call, capped a
 
 1. **Persistent conversation loop** — `run_firm` never exits until the window closes. After each graph run (DIRECT answer, CONSULT recommendation, or BUILD completion) the loop calls `await ui.get_user_input()`, re-enables the input bar, and waits for the next message. The firm acts as a chatbot for questions and as a builder for implementation tasks — in the same session.
 
-2. **Router first** — Every message is classified into DIRECT / CONSULT / BUILD before any planning. Direct questions are answered in one fast call; consult questions get a single-pass assessment; only BUILD enters the full pipeline.
+2. **Router first** — Every message is classified into DIRECT, CONSULT, QUICK, or BUILD before any planning. QUICK gives one-shot operational work a lighter path instead of forcing the full build pipeline.
 
 3. **BUILD completion banner** — When a BUILD pipeline finishes (or errors), all panels are cleared and a large coloured banner appears in the Summarizer box: green "TASK FINISHED" on success, red "ERROR" on exception. `_build_mode` is reset to False and the input bar returns to normal queue mode.
 
@@ -821,3 +610,5 @@ The Manager injects relevant KB entries at every initial planning call, capped a
 28. **Semantic knowledge base** — ChromaDB + `all-MiniLM-L6-v2` embeds research facts and phase-outcome patterns locally (~80MB). Manager injects the top-8 relevant results at planning time (capped at 800 tokens). Researcher adds facts from URL fetches. Summarizer adds patterns from phase history at run end. Obsidian vault mirrors all entries for human review.
 
 29. **Failure reporting** — On any FAILURE outcome, `summarize_node` writes `meta/reports/FAILURE_REPORT_<timestamp>.md` containing the full phase history, root cause, gate revision count, last gate feedback (capped at 1200 chars), and suggested next steps.
+
+30. **Interrupt resume chain** — Interrupted runs write a narrow checkpoint chain under `.aifirm/resume/` with `run_state.json`, phase checkpoints, an event log, and a human-readable `resume_brief.md`. On relaunch, AI Firm can offer to resume the latest interrupted run for the same normalized task and workspace instead of planning from scratch.

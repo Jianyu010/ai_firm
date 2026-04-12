@@ -747,6 +747,9 @@ class StartupDialog(QDialog):
         self._next_row: int = 0
         self._scan_status_lbl: QLabel | None = None
         self._rescan_callback = None  # set by main.py; called with no args
+        self._resume_lookup_callback = None  # set by main.py; task/workspace -> resumable run
+        self._resume_choice: str | None = None
+        self._resume_candidate: dict | None = None
 
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
@@ -790,12 +793,35 @@ class StartupDialog(QDialog):
         ws_row = QHBoxLayout()
         self._ws_edit = QLineEdit()
         self._ws_edit.setPlaceholderText("/path/to/project")
-        self._ws_edit.setText(str(Path.home() / "Desktop"))
+        self._ws_edit.setText(str(Path.cwd()))
         ws_row.addWidget(self._ws_edit, 1)
         browse_btn = QPushButton("Browse…")
         browse_btn.clicked.connect(self._browse)
         ws_row.addWidget(browse_btn)
         layout.addLayout(ws_row)
+
+        self._resume_box = QGroupBox("Interrupted Run Found")
+        self._resume_box.setStyleSheet(_group_style(_YELLOW, _YELLOW))
+        resume_layout = QVBoxLayout(self._resume_box)
+        resume_layout.setContentsMargins(8, 8, 8, 8)
+        resume_layout.setSpacing(6)
+
+        self._resume_label = QLabel("")
+        self._resume_label.setWordWrap(True)
+        self._resume_label.setStyleSheet(f"color: {_YELLOW};")
+        resume_layout.addWidget(self._resume_label)
+
+        resume_btns = QHBoxLayout()
+        self._resume_continue_btn = QPushButton("Resume")
+        self._resume_continue_btn.clicked.connect(self._choose_resume)
+        self._resume_fresh_btn = QPushButton("Start Fresh")
+        self._resume_fresh_btn.clicked.connect(self._choose_fresh)
+        resume_btns.addWidget(self._resume_continue_btn)
+        resume_btns.addWidget(self._resume_fresh_btn)
+        resume_btns.addStretch(1)
+        resume_layout.addLayout(resume_btns)
+        self._resume_box.setVisible(False)
+        layout.addWidget(self._resume_box)
 
         # ── Context-length group ──────────────────────────────────────────────
         ctx_group = QGroupBox("Context lengths  (num_ctx per model)")
@@ -866,6 +892,9 @@ class StartupDialog(QDialog):
         )
         self._start_btn.clicked.connect(self._validate_and_accept)
         layout.addWidget(self._start_btn, 0, Qt.AlignmentFlag.AlignCenter)
+
+        self._task_edit.textChanged.connect(self._clear_resume_prompt)
+        self._ws_edit.textChanged.connect(self._clear_resume_prompt)
 
     # ── Dynamic scan updates ──────────────────────────────────────────────────
 
@@ -952,6 +981,39 @@ class StartupDialog(QDialog):
         if d:
             self._ws_edit.setText(d)
 
+    def _clear_resume_prompt(self) -> None:
+        self._resume_choice = None
+        self._resume_candidate = None
+        self._resume_box.setVisible(False)
+
+    def _show_resume_prompt(self, candidate: dict) -> None:
+        self._resume_candidate = candidate
+        self._resume_choice = None
+        reason = candidate.get("interruption_reason", "(no reason recorded)")
+        self._resume_label.setText(
+            f"Task: {candidate.get('task_text', '(unknown)')}\n"
+            f"Run ID: {candidate.get('run_id', '')}\n"
+            f"Last updated: {candidate.get('last_updated_at', '')}\n"
+            f"Tier: {candidate.get('tier', '')}  ·  Phase: {candidate.get('current_phase', 1)}\n"
+            f"Resume entrypoint: {candidate.get('resume_entrypoint', 'manager_plan')}\n"
+            f"Reason: {reason}"
+        )
+        self._resume_box.setVisible(True)
+
+    def _choose_resume(self) -> None:
+        self._resume_choice = "resume"
+        self._err.setVisible(False)
+        if not self._accepted_future.done():
+            self._accepted_future.set_result(True)
+        self.hide()
+
+    def _choose_fresh(self) -> None:
+        self._resume_choice = "fresh"
+        self._err.setVisible(False)
+        if not self._accepted_future.done():
+            self._accepted_future.set_result(True)
+        self.hide()
+
     def _validate_and_accept(self) -> None:
         from core.workspace import check_safety
 
@@ -969,6 +1031,15 @@ class StartupDialog(QDialog):
         if not safe:
             self._show_err(f"Unsafe workspace: {reason}")
             return
+
+        if self._resume_lookup_callback is not None and self._resume_choice is None:
+            try:
+                candidate = self._resume_lookup_callback(task, ws)
+            except Exception:
+                candidate = None
+            if candidate:
+                self._show_resume_prompt(candidate)
+                return
 
         self._err.setVisible(False)
         if not self._accepted_future.done():
@@ -999,6 +1070,14 @@ class StartupDialog(QDialog):
     def context_lengths(self) -> dict[str, int]:
         """Return the user-edited context size for every model row."""
         return {name: sb.value() for name, sb in self._ctx_spinboxes.items()}
+
+    @property
+    def resume_choice(self) -> str | None:
+        return self._resume_choice
+
+    @property
+    def resume_candidate(self) -> dict | None:
+        return self._resume_candidate
 
 
 

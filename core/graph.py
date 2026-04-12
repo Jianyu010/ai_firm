@@ -17,6 +17,7 @@ from agents import router as router_agent
 from agents import consult as consult_agent
 from core import logger as disk_log
 from core import firm_memory
+from core import resume_state
 try:
     from core import git_manager
 except Exception:
@@ -26,6 +27,11 @@ try:
     from core import knowledge as knowledge_mod
 except Exception:
     knowledge_mod = None  # type: ignore
+
+try:
+    from core import mnemonic_bridge as _mnemo_bridge
+except Exception:
+    _mnemo_bridge = None  # type: ignore
 from core.display import ui
 from core.models import compute_allowed_models, get_tool_capable, get_model
 from core import models as _models_mod
@@ -84,6 +90,12 @@ class FirmState(TypedDict):
     phase_review_veto_count: int      # Gate 2 vetoes on the current phase; reset in advance_phase_node
     chamber_veto_feedback: str        # structured reasoning from latest Gate 2 veto
     chamber_prior_veto_feedback: str  # previous veto's feedback; injected into chamber prompts on veto 2+
+    run_id: str
+    task_key: str
+    run_status: str
+    is_resume: bool
+    resume_entrypoint: str
+    resume_summary: str
 
 
 # ---------------------------------------------------------------------------
@@ -95,9 +107,16 @@ async def router_node(state: FirmState) -> dict:
     First node in the graph. Classifies the task into DIRECT / CONSULT / QUICK / BUILD.
     DIRECT tasks are answered inline here without entering the planning pipeline.
     """
-    ui.log_event("[bold cyan]Router[/bold cyan] classifying task...")
-    tier = await router_agent.classify(state["task"], state.get("workspace_scan", {}))
-    ui.log_event(f"[cyan]Router[/cyan] → {tier}")
+    if state.get("is_resume") and state.get("tier"):
+        tier = state.get("tier", "BUILD")
+        ui.log_event(
+            f"[bold cyan]Router[/bold cyan] resume dispatch → "
+            f"{state.get('resume_entrypoint', 'manager_plan')}"
+        )
+    else:
+        ui.log_event("[bold cyan]Router[/bold cyan] classifying task...")
+        tier = await router_agent.classify(state["task"], state.get("workspace_scan", {}))
+        ui.log_event(f"[cyan]Router[/cyan] → {tier}")
 
     if tier == "BUILD":
         ui.set_build_mode(True)
@@ -118,6 +137,8 @@ async def router_node(state: FirmState) -> dict:
 
 
 def route_router(state: FirmState) -> str:
+    if state.get("is_resume"):
+        return state.get("resume_entrypoint", "manager_plan")
     tier = state.get("tier", "BUILD")
     if tier == "DIRECT":
         return "end"
@@ -215,13 +236,20 @@ async def quick_action_node(state: FirmState) -> dict:
     ui.set_manager("Running quick action worker...", mode="QUICK ACTION")
 
     initialize_workspace_dirs(state["workspace"])
-    session_id = uuid.uuid4().hex[:8].upper()
-    constitution = firm_memory.write_constitution(session_id, state["task"], state["task"])
-    firm_memory.write_task_memory(goal=state["task"], phase=1, total_phases=1)
-    firm_memory.append_key_decision(
-        "Router",
-        "Task classified as QUICK — using direct single-worker execution.",
-    )
+    if state.get("is_resume") and firm_memory.read_task_memory().strip():
+        constitution = firm_memory.load_constitution()
+        firm_memory.append_key_decision(
+            "Resume",
+            "Resuming interrupted QUICK action from saved context and artifacts.",
+        )
+    else:
+        session_id = uuid.uuid4().hex[:8].upper()
+        constitution = firm_memory.write_constitution(session_id, state["task"], state["task"])
+        firm_memory.write_task_memory(goal=state["task"], phase=1, total_phases=1)
+        firm_memory.append_key_decision(
+            "Router",
+            "Task classified as QUICK — using direct single-worker execution.",
+        )
 
     role = {
         "role_id": "quick_worker",
@@ -240,6 +268,12 @@ async def quick_action_node(state: FirmState) -> dict:
             "Always write `meta/reports/quick_action_report.md` summarizing exactly what you changed. "
             "If you mutate existing files or folders, also write "
             "`meta/jsons/quick_action_manifest.json` listing the affected paths and actions taken."
+            + (
+                f"\n\n## Resume Context\n{state.get('resume_summary', '')}\n"
+                "Inspect prior artifacts before acting. Do not blindly replay prior mutations."
+                if state.get("is_resume") and state.get("resume_summary")
+                else ""
+            )
         ),
         "output_format": (
             "Complete the task fully. Write `meta/reports/quick_action_report.md`. "
@@ -252,6 +286,12 @@ async def quick_action_node(state: FirmState) -> dict:
     ui.add_agent(role)
     result = await _run_role_safe(role, {}, state["workspace"])
     result = _ensure_quick_artifacts(state["workspace"], state["task"], result)
+    resume_state.save_checkpoint(
+        {**state, "phase_worker_results": [result], "worker_results": [result], "tier": "QUICK"},
+        "quick_action",
+        node_name="quick_action",
+        checkpoint_reason="quick action worker completed",
+    )
     ui.set_manager(result.get("output", "(no output)")[:2000], mode="QUICK ACTION")
 
     if result.get("_error"):
@@ -363,6 +403,17 @@ async def quick_verify_node(state: FirmState) -> dict:
     ui.set_gate("APPROVED", "Quick action verified")
     ui.log_event("[green]Quick Verify[/green] APPROVED")
     firm_memory.append_key_decision("Quick Verify", "Quick action artifacts passed signal-only verification.")
+    resume_state.save_checkpoint(
+        {
+            **state,
+            "phase_outcome": "SUCCESS",
+            "gate_decision": "APPROVED",
+            "resume_summary": "Quick action artifacts verified successfully.",
+        },
+        "quick_action",
+        node_name="quick_verify",
+        checkpoint_reason="quick verify passed",
+    )
     return {
         "verification_report": report,
         "gate_decision": "APPROVED",
@@ -376,6 +427,24 @@ async def quick_verify_node(state: FirmState) -> dict:
 async def quick_phase_summarize_node(state: FirmState) -> dict:
     """QUICK-specific wrapper around phase summarization without phase-transition routing."""
     return await phase_summarize_node(state)
+
+
+def _infer_relevant_tools(text: str) -> list[str]:
+    lo = text.lower()
+    tools: list[str] = []
+    if any(k in lo for k in ("python", "module", "script", "import", "syntax", "verify", "test")):
+        tools.extend(["write_file", "run_python", "read_file"])
+    if any(k in lo for k in ("edit", "modify", "existing file", "patch", "refactor")):
+        tools.extend(["read_file", "write_file"])
+    if any(k in lo for k in ("folder", "directory", "rename", "move", "copy", "command", "shell", "install")):
+        tools.extend(["list_files", "shell"])
+    if any(k in lo for k in ("research", "docs", "documentation", "url", "website", "web", "competitor")):
+        tools.append("fetch_url")
+    ordered: list[str] = []
+    for tool in tools:
+        if tool not in ordered:
+            ordered.append(tool)
+    return ordered
 
 
 async def manager_plan_node(state: FirmState) -> dict:
@@ -407,6 +476,28 @@ async def manager_plan_node(state: FirmState) -> dict:
         history = firm_memory.read_history_trend(20)
         if history:
             firm_context += f"\n## History Trend (last 20 events)\n{history}\n"
+        tool_experience = firm_memory.read_relevant_tool_experiences(
+            state["task"],
+            tools=_infer_relevant_tools(state["task"]),
+            limit=5,
+        )
+        if tool_experience:
+            firm_context += f"\n{tool_experience}\n"
+        # Broader context from MnemonicOS: decisions, concepts, incidents across all AI agents
+        if _mnemo_bridge is not None:
+            try:
+                if _mnemo_bridge.is_mnemonic_os_available():
+                    hits = _mnemo_bridge.query_mnemonic_os(state["task"], top_k=4)
+                    if hits:
+                        ctx_lines = ["## Broader Context (MnemonicOS)"]
+                        for hit in hits:
+                            t = hit.get("type", "note")
+                            title = hit.get("title", "")
+                            excerpt = hit.get("excerpt", hit.get("summary", ""))
+                            ctx_lines.append(f"- [{t}] {title}: {str(excerpt)[:160]}")
+                        firm_context += "\n" + "\n".join(ctx_lines) + "\n"
+            except Exception:
+                pass
         if knowledge_mod is not None:
             kb_context = knowledge_mod.kb().format_for_prompt(
                 state["task"],
@@ -420,6 +511,14 @@ async def manager_plan_node(state: FirmState) -> dict:
     grand_plan = state.get("grand_plan", "")
     if grand_plan and rev == 0:
         firm_context += f"\n## Grand Plan (read-only)\n{grand_plan}\n"
+    if state.get("is_resume") and state.get("resume_summary"):
+        firm_context += (
+            "\n## Resume Context — Continue The Existing Locked Plan\n"
+            "This task is being resumed after interruption. "
+            "Honor the existing locked plan unless this resume context proves it invalid. "
+            "Do not restart task exploration from scratch.\n\n"
+            f"{state.get('resume_summary', '')}\n"
+        )
 
     if rev > 0:
         plan = await manager.replan(
@@ -513,6 +612,20 @@ async def manager_plan_node(state: FirmState) -> dict:
         firm_memory.append_key_decision(
             "Manager",
             f"Revision {rev} plan produced to address gate/chamber feedback.",
+        )
+
+    if rev == 0:
+        phase_count_for_resume = plan.count("### Phase") or plan.count("## Phase") or 1
+        resume_state.save_checkpoint(
+            {
+                **state,
+                **updates,
+                "constitution": updates.get("constitution", state.get("constitution", "")),
+                "resume_summary": f"Locked plan created with {phase_count_for_resume} phase(s).",
+            },
+            "recruiter_spawn",
+            node_name="manager_plan",
+            checkpoint_reason="initial plan created",
         )
 
     return updates
@@ -634,6 +747,7 @@ def _is_qt_app(content: str) -> bool:
 
 async def recruiter_spawn_node(state: FirmState) -> dict:
     phase = state.get("current_phase", 1)
+    resume_brief = state.get("resume_summary", "") if state.get("is_resume") else ""
 
     # Log dismissal of the previous attempt's team (workers already closed themselves on finish)
     prev = state.get("phase_worker_results", [])
@@ -646,6 +760,7 @@ async def recruiter_spawn_node(state: FirmState) -> dict:
         state["plan"],
         phase=phase,
         allowed_models=state.get("allowed_models"),
+        resume_brief=resume_brief,
     )
 
     # Guard: model must support tool calling (blocks vision-only models and hallucinated names).
@@ -696,7 +811,18 @@ async def secretary_node(state: FirmState) -> dict:
         ui.log_event(f"[bold yellow]Secretary[/bold yellow] clarifying {len(roles)} role spec(s) + mapping Gate issues...")
     else:
         ui.log_event(f"[bold yellow]Secretary[/bold yellow] clarifying {len(roles)} role spec(s)...")
-    clarified = await secretary_agent.clarify(roles, gate_feedback=feedback_to_inject)
+    clarified = await secretary_agent.clarify(
+        roles,
+        gate_feedback=feedback_to_inject,
+        resume_brief=state.get("resume_summary", "") if state.get("is_resume") else "",
+    )
+    if state.get("is_resume") and state.get("resume_summary"):
+        for role in clarified:
+            role["task"] = (
+                f"## Resume Context\n{state.get('resume_summary', '')}\n\n"
+                "Continue from the saved state. Do not redo already completed work.\n\n"
+                f"{role['task']}"
+            )
     ui.log_event(f"[yellow]Secretary[/yellow] role specs sharpened")
     return {"roles": clarified}
 
@@ -774,6 +900,32 @@ async def _run_role(role: dict, completed_results: dict[str, dict], workspace: s
     if prior:
         dep_names = ", ".join(p["role_id"] for p in prior)
         ui.append_agent(role["role_id"], f"← receiving output from: {dep_names}\n")
+
+    role["_current_phase"] = role.get("_current_phase", 1)
+    tool_experience = firm_memory.read_relevant_tool_experiences(
+        role.get("task", ""),
+        tools=_infer_relevant_tools(role.get("task", "")),
+        role_hint=role.get("title", ""),
+        limit=3,
+    )
+    if tool_experience:
+        role["_tool_experience"] = tool_experience
+
+    if _mnemo_bridge is not None:
+        try:
+            if _mnemo_bridge.is_mnemonic_os_available():
+                role_query = f"{role.get('task', '')} {role.get('title', '')}".strip()
+                hits = _mnemo_bridge.query_mnemonic_os(role_query, top_k=3)
+                if hits:
+                    lines = ["## MnemonicOS Context"]
+                    for hit in hits:
+                        t = hit.get("type", "note")
+                        title = hit.get("title", "")
+                        excerpt = hit.get("excerpt", hit.get("summary", ""))
+                        lines.append(f"- [{t}] {title}: {str(excerpt)[:150]}")
+                    role["_mnemonic_context"] = "\n".join(lines)
+        except Exception:
+            pass
 
     ui.append_agent(role["role_id"], f"Task: {role['task'][:120]}\n")
 
@@ -961,6 +1113,7 @@ async def workers_node(state: FirmState) -> dict:
     ui.set_build_mode(True)
 
     roles = state["roles"]
+    current_phase = state.get("current_phase", 1)
     # Attach gate feedback directly to each role so workers receive it in their
     # system prompt, bypassing any summarization that might strip specifics.
     gate_feedback = state.get("gate_feedback", "")
@@ -968,6 +1121,11 @@ async def workers_node(state: FirmState) -> dict:
     if gate_feedback and revision_count > 0:
         for role in roles:
             role["_gate_feedback"] = gate_feedback
+    if state.get("is_resume") and state.get("resume_summary"):
+        for role in roles:
+            role["_resume_brief"] = state.get("resume_summary", "")
+    for role in roles:
+        role["_current_phase"] = current_phase
 
     # ── Identify feedback loop pairs ─────────────────────────────────────────
     # checker_for_map: coder_role_id → checker role dict
@@ -1660,6 +1818,15 @@ async def phase_review_node(state: FirmState) -> dict:
             "Chamber Review",
             f"{label} artifacts accepted by both review agents.",
         )
+        resume_state.save_checkpoint(
+            {
+                **state,
+                "resume_summary": f"{label} accepted by chamber review.",
+            },
+            "cleanup",
+            node_name="phase_review",
+            checkpoint_reason="phase review accepted",
+        )
         return {
             "chamber_prior_veto_feedback": prior_veto_feedback,
             "events": [f"Chamber review: PHASE_OK ({label})"],
@@ -2000,6 +2167,16 @@ async def summarize_node(state: FirmState) -> dict:
         except Exception as exc:
             ui.log_event(f"[dim]Git final commit skipped:[/dim] {exc}")
 
+    try:
+        run_id = state.get("run_id", "")
+        if run_id:
+            if state.get("gate_decision", "") == "FAILED":
+                resume_state.mark_failed(state["workspace"], run_id, state)
+            else:
+                resume_state.mark_complete(state["workspace"], run_id, state)
+    except Exception as exc:
+        ui.log_event(f"[dim]Resume state finalization skipped:[/dim] {exc}")
+
     return {"events": ["Run complete"]}
 
 
@@ -2019,6 +2196,7 @@ def _extract_phase_name(plan: str, phase_num: int) -> str:
 async def phase_summarize_node(state: FirmState) -> dict:
     """Zero-LLM node — harvests phase data and writes to memory. No model call."""
     phase = state.get("current_phase", 1)
+    actual_phase = phase - 1 if state.get("phase_just_completed") and phase > 1 else phase
     outcome = state.get("phase_outcome", "SUCCESS")
     failure_cause = state.get("phase_failure_cause", "")
     failure_resolution = state.get("phase_failure_resolution", "")
@@ -2027,7 +2205,7 @@ async def phase_summarize_node(state: FirmState) -> dict:
     task = state.get("task", "unknown")
 
     plan = state.get("plan", "")
-    phase_name = _extract_phase_name(plan, phase)
+    phase_name = _extract_phase_name(plan, actual_phase)
 
     # Derive what_was_done from phase_worker_results titles
     worker_titles = [r.get("title", r.get("role_id", "worker")) for r in state.get("phase_worker_results", [])[:4]]
@@ -2056,7 +2234,7 @@ async def phase_summarize_node(state: FirmState) -> dict:
     # Write to phase history in task_memory
     try:
         firm_memory.append_phase_history(
-            phase_num=phase,
+            phase_num=actual_phase,
             phase_name=phase_name,
             outcome=outcome,
             what_was_done=what_was_done,
@@ -2073,7 +2251,7 @@ async def phase_summarize_node(state: FirmState) -> dict:
         event_type = "PHASE_SUCCESS" if outcome == "SUCCESS" else "PHASE_FAILURE"
         firm_memory.append_history_trend(
             task=task,
-            phase=str(phase),
+            phase=str(actual_phase),
             event_type=event_type,
             description=good_practice or failure_cause,
             resolution=failure_resolution,
@@ -2085,15 +2263,15 @@ async def phase_summarize_node(state: FirmState) -> dict:
     force_esc = False
     if outcome == "FAILURE":
         try:
-            firm_memory.append_failure_log(phase, failure_cause, state.get("gate_feedback", ""))
-            if firm_memory.check_deadloop(task, str(phase), "PHASE_FAILURE", threshold=3):
+            firm_memory.append_failure_log(actual_phase, failure_cause, state.get("gate_feedback", ""))
+            if firm_memory.check_deadloop(task, str(actual_phase), "PHASE_FAILURE", threshold=3):
                 firm_memory.append_history_trend(
-                    task=task, phase=str(phase), event_type="DEADLOOP_DETECTED",
-                    description=f"3+ consecutive failures on phase {phase}",
+                    task=task, phase=str(actual_phase), event_type="DEADLOOP_DETECTED",
+                    description=f"3+ consecutive failures on phase {actual_phase}",
                     resolution="Escalation triggered",
                 )
                 force_esc = True
-                ui.log_event(f"[bold red]Deadloop detected[/bold red] — phase {phase} failed 3+ times")
+                ui.log_event(f"[bold red]Deadloop detected[/bold red] — phase {actual_phase} failed 3+ times")
         except Exception as exc:
             ui.log_event(f"[dim]phase_summarize: deadloop check error (non-fatal):[/dim] {exc}")
 
@@ -2101,7 +2279,7 @@ async def phase_summarize_node(state: FirmState) -> dict:
     try:
         learning = failure_cause if outcome == "FAILURE" else good_practice
         firm_memory.append_firm_memory(
-            task_title=f"{task[:50]} [Phase {phase}]",
+            task_title=f"{task[:50]} [Phase {actual_phase}]",
             outcome=outcome,
             phase_count=1,
             rejector_loop_count=0,
@@ -2113,8 +2291,20 @@ async def phase_summarize_node(state: FirmState) -> dict:
 
     updates: dict = {
         "phase_just_completed": False,
-        "events": [f"Phase {phase} summarized ({outcome})"],
+        "events": [f"Phase {actual_phase} summarized ({outcome})"],
     }
+    next_entrypoint = "quick_action" if state.get("tier") == "QUICK" else "recruiter_spawn"
+    resume_state.save_checkpoint(
+        {
+            **state,
+            "resume_summary": good_practice or failure_cause or f"Phase {actual_phase} summarized.",
+        },
+        next_entrypoint,
+        node_name="phase_summarize",
+        phase_checkpoint=True,
+        completed_phase=actual_phase,
+        checkpoint_reason="phase summarized",
+    )
     if force_esc:
         updates["force_escalation"] = True
     return updates
@@ -2607,6 +2797,8 @@ def build_graph():
         "consult":      "consult",
         "quick_action": "quick_action",
         "manager_plan": "manager_plan",
+        "recruiter_spawn": "recruiter_spawn",
+        "cleanup":      "cleanup",
     })
     g.add_conditional_edges("consult", route_consult, {
         "manager_plan": "manager_plan",

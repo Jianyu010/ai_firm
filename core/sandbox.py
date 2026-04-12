@@ -55,7 +55,18 @@ async def run(worker_output: str, role_id: str = "output", timeout: int = 30) ->
             "exit_code": None, "workspace": None, "files_created": [],
         }
 
-    ws = _workspace or Path.cwd()
+    ws = _workspace
+    if ws is None:
+        return {
+            "ran": False,
+            "stdout": "",
+            "stderr": (
+                "Workspace not initialized; refusing to run code outside the project workspace."
+            ),
+            "exit_code": None,
+            "workspace": None,
+            "files_created": [],
+        }
     aifirm_dir = ws / ".aifirm"
     scripts_dir = aifirm_dir / "scripts"
     scripts_dir.mkdir(parents=True, exist_ok=True)
