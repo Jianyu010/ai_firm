@@ -20,6 +20,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from core.features import mnemonic_os_enabled
 from core.paths import DATABASE_DIR
 
 try:
@@ -596,7 +597,7 @@ def append_tool_experience(
     with p.open("a") as f:
         f.write(entry)
 
-    if _MNEMO_AVAILABLE:
+    if _MNEMO_AVAILABLE and mnemonic_os_enabled():
         try:
             if _mnemo.is_mnemonic_os_available():
                 exp = dict(
@@ -606,9 +607,9 @@ def append_tool_experience(
                     tags=tags,
                 )
                 content = _mnemo.format_experience_as_session(exp)
-                slug = re.sub(r"[^a-z0-9]+", "-", tool.lower())[:40].strip("-")
+                slug = _mnemo_session_slug("tool-exp", tool, max_length=40)
                 _mnemo.ingest_mnemonic_session(
-                    "ai_firm", f"tool-exp-{slug}", content, tags=list(tags) + ["tool-memory"]
+                    "ai_firm", slug, content, tags=list(tags) + ["tool-memory"]
                 )
         except Exception:
             pass
@@ -691,7 +692,7 @@ def read_relevant_tool_experiences(
 
     # Supplement with MnemonicOS hits (optional — degrades gracefully)
     mnemonic_bullets: list[str] = []
-    if _MNEMO_AVAILABLE:
+    if _MNEMO_AVAILABLE and mnemonic_os_enabled():
         try:
             if _mnemo.is_mnemonic_os_available():
                 query = f"{task} {' '.join(tools or [])} {role_hint}".strip()
@@ -875,13 +876,13 @@ def append_firm_memory(
     with p.open("a") as f:
         f.write(entry)
 
-    if _MNEMO_AVAILABLE:
+    if _MNEMO_AVAILABLE and mnemonic_os_enabled():
         try:
             if _mnemo.is_mnemonic_os_available():
                 content = _mnemo.format_firm_memory_as_session(task_title, outcome, learnings, tags)
-                slug = re.sub(r"[^a-z0-9]+", "-", task_title.lower())[:40].strip("-")
+                slug = _mnemo_session_slug("firm-mem", task_title, max_length=40)
                 _mnemo.ingest_mnemonic_session(
-                    "ai_firm", f"firm-mem-{slug}", content, tags=list(tags) + ["firm-memory"]
+                    "ai_firm", slug, content, tags=list(tags) + ["firm-memory"]
                 )
         except Exception:
             pass
@@ -915,13 +916,13 @@ def append_pattern(section: str, pattern: str) -> None:
         content += f"\n{header}\n- {pattern}\n"
     p.write_text(content)
 
-    if _MNEMO_AVAILABLE:
+    if _MNEMO_AVAILABLE and mnemonic_os_enabled():
         try:
             if _mnemo.is_mnemonic_os_available():
                 session_content = _mnemo.format_pattern_as_session(section, pattern)
-                slug = re.sub(r"[^a-z0-9]+", "-", section.lower())[:40].strip("-")
+                slug = _mnemo_session_slug("pattern", section, max_length=40)
                 _mnemo.ingest_mnemonic_session(
-                    "ai_firm", f"pattern-{slug}", session_content,
+                    "ai_firm", slug, session_content,
                     tags=["pattern-library", section.lower()[:30]]
                 )
         except Exception:
@@ -948,20 +949,6 @@ def append_board_row(
     with p.open("a") as f:
         f.write(row)
 
-    if _MNEMO_AVAILABLE:
-        try:
-            if _mnemo.is_mnemonic_os_available():
-                session_content = _mnemo.format_board_row_as_session(
-                    board, task, phase, what, recovery, tags
-                )
-                slug = re.sub(r"[^a-z0-9]+", "-", task.lower())[:30].strip("-")
-                _mnemo.ingest_mnemonic_session(
-                    "ai_firm", f"{board}-{slug}", session_content,
-                    tags=[board, "outcome-board"]
-                )
-        except Exception:
-            pass
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -969,6 +956,13 @@ def append_board_row(
 
 def _task_slug(task: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", task.lower())[:40].strip("_")
+
+
+def _mnemo_session_slug(prefix: str, raw: str, *, max_length: int = 40) -> str:
+    """Generate a collision-resistant MnemonicOS session slug."""
+    base = re.sub(r"[^a-z0-9]+", "-", raw.lower())[:max_length].strip("-") or "entry"
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M")
+    return f"{prefix}-{base}-{timestamp}"
 
 
 def _extract_tags(task: str) -> list[str]:

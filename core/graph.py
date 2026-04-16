@@ -37,6 +37,7 @@ from core.models import compute_allowed_models, get_tool_capable, get_model
 from core import models as _models_mod
 from core.ollama_client import chat, load_prompt, list_installed_models
 from core.workspace import initialize_workspace_dirs
+from core.features import mnemonic_os_enabled, web_fetch_enabled
 
 
 # ---------------------------------------------------------------------------
@@ -484,7 +485,7 @@ async def manager_plan_node(state: FirmState) -> dict:
         if tool_experience:
             firm_context += f"\n{tool_experience}\n"
         # Broader context from MnemonicOS: decisions, concepts, incidents across all AI agents
-        if _mnemo_bridge is not None:
+        if _mnemo_bridge is not None and mnemonic_os_enabled():
             try:
                 if _mnemo_bridge.is_mnemonic_os_available():
                     hits = _mnemo_bridge.query_mnemonic_os(state["task"], top_k=4)
@@ -648,6 +649,12 @@ async def explore_and_research_node(state: FirmState) -> dict:
         return report
 
     async def _research() -> str:
+        if not web_fetch_enabled():
+            ui.log_event("[yellow]Research[/yellow] skipped — web fetch disabled")
+            return (
+                "## Research Unavailable\n\n"
+                "Online URL fetch is disabled by configuration, so the researcher did not browse the web."
+            )
         # scenarios="" because exploration hasn't completed yet; runs concurrently
         report = await researcher_agent.research(state["task"], state["plan"], scenarios="")
         lines = [l for l in report.strip().splitlines() if l.strip()]
@@ -911,7 +918,7 @@ async def _run_role(role: dict, completed_results: dict[str, dict], workspace: s
     if tool_experience:
         role["_tool_experience"] = tool_experience
 
-    if _mnemo_bridge is not None:
+    if _mnemo_bridge is not None and mnemonic_os_enabled():
         try:
             if _mnemo_bridge.is_mnemonic_os_available():
                 role_query = f"{role.get('task', '')} {role.get('title', '')}".strip()

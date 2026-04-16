@@ -9,6 +9,7 @@ import httpx
 from core.ollama_client import chat_with_tools
 from core.sandbox import get_workspace
 from core import firm_memory
+from core.features import web_fetch_enabled
 
 # ── Tool definitions (sent to model as JSON schema) ───────────────────────────
 
@@ -137,6 +138,13 @@ _TOOLS = [
 ]
 
 
+def _available_tools() -> list[dict]:
+    tools = list(_TOOLS)
+    if web_fetch_enabled():
+        return tools
+    return [tool for tool in tools if tool.get("function", {}).get("name") != "fetch_url"]
+
+
 # ── Meta-path redirect helper ─────────────────────────────────────────────────
 
 import re as _re
@@ -245,6 +253,8 @@ async def _execute_tool(name: str, args: dict, workspace: Path, files_written: l
         return "\n".join(parts)
 
     if name == "fetch_url":
+        if not web_fetch_enabled():
+            return "ERROR: fetch_url is disabled by configuration."
         url = args.get("url", "")
         max_chars = int(args.get("max_chars", 8000))
         try:
@@ -392,7 +402,7 @@ async def execute(role: dict, prior_outputs: list[dict] | None = None, on_tool_c
         model=role["model"],
         system=system,
         messages=messages,
-        tools=_TOOLS,
+        tools=_available_tools(),
         tool_executor=executor,
         on_tool_call=on_tool_call,
     )

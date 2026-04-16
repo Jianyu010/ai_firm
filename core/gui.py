@@ -24,16 +24,20 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QCloseEvent, QTextCursor
+from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QCloseEvent, QIcon, QPainter, QPen, QPixmap, QTextCursor
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QDialog, QFileDialog, QFrame,
+    QApplication, QDialog, QFileDialog, QFrame, QGraphicsOpacityEffect,
     QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
     QPushButton, QPlainTextEdit, QScrollArea, QSizePolicy, QSpinBox,
     QSplitter, QTextEdit, QVBoxLayout, QWidget,
 )
 
 from core import logger as disk_log
+from core.features import (
+    mnemonic_os_enabled as get_mnemonic_os_enabled,
+    web_fetch_enabled as get_web_fetch_enabled,
+)
 
 
 # ── Dracula-inspired dark palette ─────────────────────────────────────────────
@@ -110,6 +114,64 @@ def _now() -> str:
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
+
+def _make_globe_icon(color: str, size: int = 18) -> QIcon:
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    pen = QPen(QColor(color))
+    pen.setWidth(2)
+    painter.setPen(pen)
+
+    margin = 2
+    diameter = size - margin * 2
+    painter.drawEllipse(margin, margin, diameter, diameter)
+
+    cx = size / 2
+    top = margin + 1
+    bottom = size - margin - 1
+    left = margin + 1
+    right = size - margin - 1
+
+    painter.drawLine(int(cx), top, int(cx), bottom)
+    painter.drawLine(left, int(size * 0.36), right, int(size * 0.36))
+    painter.drawLine(left, int(size * 0.64), right, int(size * 0.64))
+
+    painter.drawArc(margin + 2, margin, diameter - 4, diameter, 16 * 70, 16 * 220)
+    painter.drawArc(margin + 2, margin, diameter - 4, diameter, -16 * 110, 16 * 220)
+    painter.end()
+    return QIcon(pixmap)
+
+
+def _make_bookshelf_icon(color: str, size: int = 18) -> QIcon:
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    pen = QPen(QColor(color))
+    pen.setWidth(2)
+    painter.setPen(pen)
+
+    left = 3
+    right = size - 3
+    top = 3
+    bottom = size - 3
+
+    painter.drawLine(left, bottom, right, bottom)
+    painter.drawLine(left, top, left, bottom)
+    painter.drawLine(right, top + 1, right, bottom)
+    painter.drawLine(left + 2, int(size * 0.56), right - 2, int(size * 0.56))
+
+    painter.drawLine(left + 3, top + 1, left + 5, bottom - 3)
+    painter.drawLine(left + 7, top + 2, left + 9, int(size * 0.56) - 2)
+    painter.drawLine(int(size * 0.58), top + 1, int(size * 0.58), bottom - 3)
+    painter.drawLine(int(size * 0.72), top + 2, int(size * 0.78), int(size * 0.56) - 2)
+    painter.drawLine(int(size * 0.68), int(size * 0.56) + 2, int(size * 0.74), bottom - 2)
+    painter.end()
+    return QIcon(pixmap)
 
 def _group_style(border: str, title: str) -> str:
     """Return a stylesheet string for a QGroupBox with a coloured border."""
@@ -729,6 +791,8 @@ class StartupDialog(QDialog):
     def __init__(
         self,
         initial_ctx: dict[str, int] | None = None,
+        initial_web_fetch_enabled: bool | None = None,
+        initial_mnemonic_os_enabled: bool | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -741,7 +805,7 @@ class StartupDialog(QDialog):
 
         # Context-length / enable-disable state
         self._ctx_spinboxes: dict[str, QSpinBox] = {}
-        self._ctx_checkboxes: dict[str, QCheckBox] = {}
+        self._ctx_checkboxes: dict[str, QPushButton] = {}
         self._ctx_labels: dict[str, QLabel] = {}
         self._ctx_grid: QGridLayout | None = None
         self._next_row: int = 0
@@ -750,6 +814,11 @@ class StartupDialog(QDialog):
         self._resume_lookup_callback = None  # set by main.py; task/workspace -> resumable run
         self._resume_choice: str | None = None
         self._resume_candidate: dict | None = None
+        self._web_fetch_button: QPushButton | None = None
+        self._mnemonic_os_button: QPushButton | None = None
+        self._toggle_toast: QLabel | None = None
+        self._toggle_toast_fx: QGraphicsOpacityEffect | None = None
+        self._toggle_toast_anim: QPropertyAnimation | None = None
 
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
@@ -786,9 +855,55 @@ class StartupDialog(QDialog):
         layout.addWidget(self._task_edit)
 
         # ── Workspace picker ──────────────────────────────────────────────────
+        ws_header = QHBoxLayout()
         lbl_ws = QLabel("Workspace directory  (files will be written here)")
         lbl_ws.setStyleSheet(f"color: {_FG}; font-weight: bold;")
-        layout.addWidget(lbl_ws)
+        ws_header.addWidget(lbl_ws)
+        ws_header.addStretch(1)
+
+        self._toggle_toast = QLabel("")
+        self._toggle_toast.setFixedWidth(220)
+        self._toggle_toast.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._toggle_toast.setStyleSheet(
+            f"color: {_CYAN}; font-size: 11px; font-weight: bold; padding-right: 8px;"
+        )
+        self._toggle_toast_fx = QGraphicsOpacityEffect(self._toggle_toast)
+        self._toggle_toast.setGraphicsEffect(self._toggle_toast_fx)
+        self._toggle_toast_fx.setOpacity(0.0)
+        self._toggle_toast_anim = QPropertyAnimation(self._toggle_toast_fx, b"opacity", self)
+        self._toggle_toast_anim.setDuration(900)
+        self._toggle_toast_anim.setEasingCurve(QEasingCurve.Type.InOutQuad)
+        self._toggle_toast_anim.finished.connect(self._on_toggle_toast_finished)
+        ws_header.addWidget(self._toggle_toast, 0, Qt.AlignmentFlag.AlignRight)
+
+        self._mnemonic_os_button = QPushButton("")
+        self._mnemonic_os_button.setCheckable(True)
+        self._mnemonic_os_button.setChecked(
+            get_mnemonic_os_enabled() if initial_mnemonic_os_enabled is None else initial_mnemonic_os_enabled
+        )
+        self._mnemonic_os_button.setFlat(True)
+        self._mnemonic_os_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._mnemonic_os_button.setFixedSize(34, 28)
+        self._mnemonic_os_button.setIconSize(QSize(18, 18))
+        self._mnemonic_os_button.setToolTip("Enable or disable MnemonicOS integration for this session")
+        self._apply_mnemonic_os_button_style(self._mnemonic_os_button.isChecked())
+        self._mnemonic_os_button.toggled.connect(self._on_mnemonic_os_toggled)
+        ws_header.addWidget(self._mnemonic_os_button, 0, Qt.AlignmentFlag.AlignRight)
+
+        self._web_fetch_button = QPushButton("")
+        self._web_fetch_button.setCheckable(True)
+        self._web_fetch_button.setChecked(
+            get_web_fetch_enabled() if initial_web_fetch_enabled is None else initial_web_fetch_enabled
+        )
+        self._web_fetch_button.setFlat(True)
+        self._web_fetch_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._web_fetch_button.setFixedSize(32, 28)
+        self._web_fetch_button.setIconSize(QSize(18, 18))
+        self._web_fetch_button.setToolTip("Enable or disable online fetch for this session")
+        self._apply_web_fetch_button_style(self._web_fetch_button.isChecked())
+        self._web_fetch_button.toggled.connect(self._on_web_fetch_toggled)
+        ws_header.addWidget(self._web_fetch_button, 0, Qt.AlignmentFlag.AlignRight)
+        layout.addLayout(ws_header)
 
         ws_row = QHBoxLayout()
         self._ws_edit = QLineEdit()
@@ -916,10 +1031,19 @@ class StartupDialog(QDialog):
         if name in self._ctx_spinboxes or self._ctx_grid is None:
             return
 
-        cb = QCheckBox()
+        cb = QPushButton()
+        cb.setCheckable(True)
         cb.setChecked(True)
-        cb.setFixedWidth(20)
+        cb.setFixedSize(20, 20)
         cb.setToolTip("Uncheck to exclude this model from the session")
+        cb.setStyleSheet(
+            "QPushButton {"
+            f"  background: {_SURFACE};"
+            f"  border: 1px solid {_COMMENT};"
+            "  border-radius: 4px;"
+            "}"
+            f"QPushButton:checked {{ background: {_CYAN}; border-color: {_CYAN}; }}"
+        )
 
         lbl = QLabel(name)
         lbl.setStyleSheet(f"color: {_FG}; font-size: 11px;")
@@ -1050,6 +1174,71 @@ class StartupDialog(QDialog):
         self._err.setText(msg)
         self._err.setVisible(True)
 
+    def _on_web_fetch_toggled(self, checked: bool) -> None:
+        self._apply_web_fetch_button_style(checked)
+        self._show_toggle_toast(
+            "online function enabled" if checked else "online function disabled",
+            _GREEN if checked else _COMMENT,
+        )
+
+    def _on_mnemonic_os_toggled(self, checked: bool) -> None:
+        self._apply_mnemonic_os_button_style(checked)
+        self._show_toggle_toast(
+            "MnemonicOS enabled" if checked else "MnemonicOS disabled",
+            _GREEN if checked else _COMMENT,
+        )
+
+    def _show_toggle_toast(self, message: str, color: str) -> None:
+        if self._toggle_toast is None or self._toggle_toast_fx is None or self._toggle_toast_anim is None:
+            return
+        self._toggle_toast_anim.stop()
+        self._toggle_toast.setText(message)
+        self._toggle_toast.setStyleSheet(
+            f"color: {color}; font-size: 11px; font-weight: bold; padding-right: 8px;"
+        )
+        self._toggle_toast_fx.setOpacity(1.0)
+        self._toggle_toast_anim.setStartValue(1.0)
+        self._toggle_toast_anim.setEndValue(0.0)
+        self._toggle_toast_anim.start()
+
+    def _on_toggle_toast_finished(self) -> None:
+        if self._toggle_toast is None or self._toggle_toast_fx is None:
+            return
+        self._toggle_toast.setText("")
+        self._toggle_toast_fx.setOpacity(0.0)
+
+    def _apply_web_fetch_button_style(self, checked: bool) -> None:
+        if self._web_fetch_button is None:
+            return
+        accent = _CYAN if checked else _COMMENT
+        self._web_fetch_button.setIcon(_make_globe_icon(accent))
+        self._web_fetch_button.setIconSize(QSize(18, 18))
+        self._web_fetch_button.setStyleSheet(
+            "QPushButton {"
+            "  background: transparent;"
+            "  border: none;"
+            "  padding: 0;"
+            "}"
+            "QPushButton:hover { background: transparent; }"
+            "QPushButton:pressed { background: transparent; }"
+        )
+
+    def _apply_mnemonic_os_button_style(self, checked: bool) -> None:
+        if self._mnemonic_os_button is None:
+            return
+        accent = _MAGENTA if checked else _COMMENT
+        self._mnemonic_os_button.setIcon(_make_bookshelf_icon(accent))
+        self._mnemonic_os_button.setIconSize(QSize(18, 18))
+        self._mnemonic_os_button.setStyleSheet(
+            "QPushButton {"
+            "  background: transparent;"
+            "  border: none;"
+            "  padding: 0;"
+            "}"
+            "QPushButton:hover { background: transparent; }"
+            "QPushButton:pressed { background: transparent; }"
+        )
+
     def closeEvent(self, event: QCloseEvent) -> None:
         """Closing the dialog (X button) signals rejection."""
         if not self._accepted_future.done():
@@ -1078,6 +1267,14 @@ class StartupDialog(QDialog):
     @property
     def resume_candidate(self) -> dict | None:
         return self._resume_candidate
+
+    @property
+    def web_fetch_enabled(self) -> bool:
+        return bool(self._web_fetch_button and self._web_fetch_button.isChecked())
+
+    @property
+    def mnemonic_os_enabled(self) -> bool:
+        return bool(self._mnemonic_os_button and self._mnemonic_os_button.isChecked())
 
 
 

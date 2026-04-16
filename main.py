@@ -24,6 +24,12 @@ try:
     from core import knowledge as knowledge_mod
 except Exception:
     knowledge_mod = None  # type: ignore
+from core.features import (
+    mnemonic_os_enabled as get_mnemonic_os_enabled,
+    set_mnemonic_os_enabled,
+    set_web_fetch_enabled,
+    web_fetch_enabled as get_web_fetch_enabled,
+)
 from core.workspace import scan as scan_workspace
 from core.graph import GRAPH
 from core.gui import ui, FirmWindow, StartupDialog, APP_STYLE
@@ -210,6 +216,8 @@ async def run_firm(
     ctx_overrides: dict[str, int] | None = None,
     prefetched_survey: dict | None = None,
     disabled_models: set[str] | None = None,
+    web_fetch_enabled: bool | None = None,
+    mnemonic_os_enabled: bool | None = None,
     resume_payload: dict | None = None,
 ) -> None:
     """
@@ -224,6 +232,8 @@ async def run_firm(
     disk_log.init(cwd)
     sandbox.init(cwd)
     firm_memory.init(cwd)
+    set_web_fetch_enabled(web_fetch_enabled)
+    set_mnemonic_os_enabled(mnemonic_os_enabled)
     ws_scan = scan_workspace(cwd)
     ui.start(task)
     ui.set_input_enabled(False)   # disable while first task runs
@@ -372,7 +382,11 @@ async def _startup_and_run() -> None:
     """Async entry point: scan models while StartupDialog is visible."""
     initial_ctx = _build_initial_ctx_map()
 
-    dialog = StartupDialog(initial_ctx=initial_ctx)
+    dialog = StartupDialog(
+        initial_ctx=initial_ctx,
+        initial_web_fetch_enabled=get_web_fetch_enabled(),
+        initial_mnemonic_os_enabled=get_mnemonic_os_enabled(),
+    )
     dialog._resume_lookup_callback = lambda task, ws: resume_state.find_resumable_run(task, str(ws))
     dialog.show()
 
@@ -456,6 +470,8 @@ async def _startup_and_run() -> None:
     cwd              = dialog.workspace
     ctx_overrides    = dialog.context_lengths
     disabled_models  = dialog.disabled_models
+    web_fetch_enabled = dialog.web_fetch_enabled
+    mnemonic_os_enabled = dialog.mnemonic_os_enabled
     resume_payload   = dialog.resume_candidate if dialog.resume_choice == "resume" else None
 
     if dialog.resume_choice == "fresh" and dialog.resume_candidate:
@@ -482,6 +498,8 @@ async def _startup_and_run() -> None:
         ctx_overrides=ctx_overrides,
         prefetched_survey=prefetched_survey,
         disabled_models=disabled_models,
+        web_fetch_enabled=web_fetch_enabled,
+        mnemonic_os_enabled=mnemonic_os_enabled,
         resume_payload=resume_payload,
     )
     QApplication.quit()

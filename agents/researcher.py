@@ -11,6 +11,7 @@ from core import firm_memory
 from core import knowledge as knowledge_mod
 from core.display import ui
 from core.models import get_model
+from core.features import web_fetch_enabled
 _SYSTEM = load_prompt("researcher")
 
 
@@ -109,6 +110,13 @@ async def research(task: str, plan: str, scenarios: str = "") -> str:
     Returns a structured research report to enrich deliberation.
     Only call once per session (initial planning phase).
     """
+    if not web_fetch_enabled():
+        return (
+            "## Research Unavailable\n\n"
+            "Online URL fetch is currently disabled by configuration, so no web research was performed. "
+            "Proceed using workspace context, firm memory, and design review only."
+        )
+
     # Pre-fetch DDG results so the model has concrete leads — models often skip
     # the search step entirely when left to construct the URL themselves.
     search_results = await _ddg_search(task[:120])

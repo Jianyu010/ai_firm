@@ -78,6 +78,8 @@ Once the window opens the firm runs as a **persistent conversation loop**. Type 
 - **CONSULT** — Design/review questions get a structured recommendation in the Manager panel. Reply naturally (e.g. *"build it"*) to escalate to the full pipeline.
 - **BUILD** — The full multi-agent pipeline runs. The input bar **stays enabled** during BUILD — use it to inject live directives. The Manager picks them up at its next invocation (replan, review, or refocus). When BUILD finishes, all panels clear and a large **TASK FINISHED** banner appears (red on error).
 
+**Web fetch toggle:** The startup dialog now includes an **Online research** checkbox. It is off by default, and it controls both the planning-time researcher browsing step and worker access to `fetch_url` for the current app session. If you want a different default before the GUI opens, you can still launch with `AIFIRM_ENABLE_WEB_FETCH=1`.
+
 **Live directive injection (BUILD mode):** While workers are running, type a message in the input bar and press Enter. The directive is written to `task_memory.md` with a `[PENDING]` tag. At the Manager's next invocation the directive is prepended to the prompt. After the LLM responds, the tag is updated to `[PROCESSED: <timestamp>]`. Worker execution is never interrupted — the directive is consumed at the next natural Manager cycle.
 
 **Git integration:** On the first BUILD run in a workspace, AI Firm checks for a configured git remote. If none is found, a non-blocking yellow banner appears above the main panels. Enter a GitHub URL and click **Connect** to link the repo. From that point forward, every completed phase is committed (`feat(phase-N): ...`) and the final task end is committed (`chore(task-done):` or `fix(task-failed):`). All commits push automatically if a remote is configured.
@@ -359,7 +361,7 @@ ChromaDB + Obsidian vault for semantic recall across runs. Degrades gracefully i
 
 **Embedding model:** `all-MiniLM-L6-v2` — ~80MB, fully local, no API key.
 
-**Collections:** `facts` (from researcher URL fetches) and `patterns` (from phase outcomes).
+**Collections:** `facts` (from researcher URL fetches, when enabled) and `patterns` (from phase outcomes).
 
 | Method | Purpose |
 |---|---|
@@ -369,7 +371,7 @@ ChromaDB + Obsidian vault for semantic recall across runs. Degrades gracefully i
 | `format_for_prompt(query_text, tags, max_tokens=800)` | Returns formatted markdown block for Manager prompt injection; truncates at 800 token budget |
 
 **When data is added:**
-- `facts` — after each researcher URL fetch (`agents/researcher.py`)
+- `facts` — after each researcher URL fetch (`agents/researcher.py`) when web fetch is enabled
 - `patterns` — at end of run from `## Phase History` in `task_memory.md`: `FAILURE_RECOVERY` for phases with root cause + resolution; `CODING` for phases with good practice noted
 
 **When data is read:**
